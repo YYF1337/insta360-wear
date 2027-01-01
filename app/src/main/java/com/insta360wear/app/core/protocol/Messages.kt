@@ -37,6 +37,7 @@ object OptionType {
     const val VIDEO_SUB_MODE = 41
     const val CAMERA_TYPE = 48
     const val TELEVISION_SYSTEM = 57
+    const val FOCUS_SENSOR = 82
     const val CAMERA_POSTURE = 93
     const val LED_SWITCH = 120
 }

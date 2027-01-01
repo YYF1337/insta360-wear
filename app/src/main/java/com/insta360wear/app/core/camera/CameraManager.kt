@@ -16,6 +16,8 @@ import com.insta360wear.app.core.protocol.CameraMessages
 import com.insta360wear.app.core.protocol.CameraOptions
 import com.insta360wear.app.core.protocol.CameraProtocol
 import com.insta360wear.app.core.protocol.MessageCode
+import com.insta360wear.app.core.protocol.OptionType
+import com.insta360wear.app.core.protocol.Proto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +41,20 @@ object CameraManager {
     private var connectJob: Job? = null
     private var previewDecoder: PreviewDecoder? = null
     private var previewSurface: Surface? = null
+    private var liveViewActive = false
+    private var savedPhotoSubMode: Int? = null
+    private var savedVideoSubMode: Int? = null
+    private var previewJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var liveViewJob: Job? = null
+    private var liveViewAttempts = 0
+
+    /** Snapshot of the camera state used to decide whether live-view is needed. */
+    private data class CameraState(
+        val photoSubMode: Int?,
+        val videoSubMode: Int?,
+        val focusSensor: Int?,
+    )
     private var bleJob: Job? = null
     private var bleScanRunning = false
     private var lastScanAt = 0L
@@ -229,6 +245,7 @@ object CameraManager {
     fun disconnect() {
         val p = protocol
         val wasPreviewing = previewDecoder != null
+        val hadLiveView = liveViewActive
         stopPreviewInternal(sendStop = false)
         BleCameraClient.disconnect()
         infoJob?.cancel(); infoJob = null
@@ -238,12 +255,16 @@ object CameraManager {
             if (wasPreviewing && p.isConnected) {
                 scope.launch {
                     runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 1_500) }
-                    exitLiveView(p)
+                    if (hadLiveView) leaveLiveView(p)
+                    resetLiveViewState()
                     p.close()
                 }
             } else {
+                resetLiveViewState()
                 p.close()
             }
+        } else {
+            resetLiveViewState()
         }
         AppState.update {
             it.copy(
@@ -283,10 +304,14 @@ object CameraManager {
         if (!p.isConnected) return
         scope.launch {
             AppState.update { it.copy(message = "Capturing photo…", photoSaving = true) }
-            // Stop the live-view stream before switching modes; the decoder keeps the
+            previewJob?.cancel(); watchdogJob?.cancel(); liveViewJob?.cancel()
+            // Stop the preview stream before switching modes; the decoder keeps the
             // last clean frame and avoids reconfiguring on the same Surface.
             runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
-            exitLiveView(p, CameraCommands.FUNCTION_MODE_NORMAL_IMAGE)
+            if (liveViewActive) {
+                // 360 live-view: leave it and switch the camera to normal photo mode.
+                leaveLiveView(p, CameraCommands.FUNCTION_MODE_NORMAL_IMAGE)
+            }
             // Photo mode needs photo_sub_mode = PHOTO_SINGLE; otherwise the camera stays
             // in PHOTO_NONE and silently ignores TAKE_PICTURE.
             runCatching {
@@ -298,8 +323,8 @@ object CameraManager {
             }
             kotlinx.coroutines.delay(500)
             // X5 takes several seconds to process a 72MP photo; wait for its response
-            // before re-entering live-view mode, otherwise the photo completion resets
-            // the camera back to the normal 2656x1328 preview stream.
+            // before restarting the preview stream, otherwise the photo completion
+            // resets the camera back to the normal 2656x1328 preview stream.
             p.command(MessageCode.TAKE_PICTURE, CameraCommands.buildTakePicture(), 12_000)
                 .onSuccess { AppState.update { it.copy(message = "Photo captured") } }
                 .onFailure { e ->
@@ -314,7 +339,21 @@ object CameraManager {
                     }
                 }
             AppState.update { it.copy(photoSaving = false) }
-            restartLiveViewPreview(p)
+            // Return to normal video mode so the normal preview stream can resume.
+            // Switching video_sub_mode keeps the current lens mode (single-lens stays
+            // single-lens; 360 stays 360) and only leaves the photo submode.
+            if (p.isConnected) {
+                runCatching { p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetVideoSubMode(0), 2_000) }
+                runCatching {
+                    p.command(
+                        MessageCode.SET_PHOTOGRAPHY_OPTIONS,
+                        CameraCommands.buildSetFunctionMode(CameraCommands.FUNCTION_MODE_NORMAL_VIDEO),
+                        2_000,
+                    )
+                }
+                kotlinx.coroutines.delay(300)
+            }
+            restartPreviewStream(p)
             loadFiles()
         }
     }
@@ -324,11 +363,28 @@ object CameraManager {
         if (!p.isConnected) return
         scope.launch {
             AppState.update { it.copy(message = "Starting recording…") }
-            // Stop the live-view stream before leaving live-view mode so the camera does
-            // not push a 2656x1328/1664x832 stream that would force a codec rebuild.
+            previewJob?.cancel(); watchdogJob?.cancel(); liveViewJob?.cancel()
+            // Stop the preview stream before switching modes so the camera does not push
+            // a stream that would force a codec rebuild.
             runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
-            // Recording runs in the normal video function mode; leave live-view first.
-            exitLiveView(p, CameraCommands.FUNCTION_MODE_NORMAL_VIDEO)
+            if (liveViewActive) {
+                // 360 live-view: leave it and restore normal video mode for recording.
+                leaveLiveView(p, CameraCommands.FUNCTION_MODE_NORMAL_VIDEO)
+            } else {
+                // Single-lens / normal mode: only switch photo -> video when needed,
+                // without touching the lens mode.
+                val inPhotoMode = readCameraState(p)?.photoSubMode?.let { it != 100 } == true
+                if (inPhotoMode) {
+                    runCatching { p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetVideoSubMode(0), 2_000) }
+                    runCatching {
+                        p.command(
+                            MessageCode.SET_PHOTOGRAPHY_OPTIONS,
+                            CameraCommands.buildSetFunctionMode(CameraCommands.FUNCTION_MODE_NORMAL_VIDEO),
+                            2_000,
+                        )
+                    }
+                }
+            }
             kotlinx.coroutines.delay(400)
             p.command(MessageCode.START_CAPTURE, CameraCommands.buildStartCapture(), 8_000)
                 .onSuccess { AppState.update { it.copy(recording = true, message = "Recording") } }
@@ -344,7 +400,7 @@ object CameraManager {
             p.command(MessageCode.STOP_CAPTURE, CameraCommands.buildStopCapture(), 10_000)
                 .onSuccess {
                     AppState.update { it.copy(recording = false, message = "Recording stopped") }
-                    restartLiveViewPreview(p)
+                    restartPreviewStream(p)
                 }
                 .onFailure { e -> AppState.update { it.copy(message = friendlyError(e.message)) } }
         }
@@ -445,24 +501,12 @@ object CameraManager {
         stopPreviewInternal(sendStop = false)
         previewSurface = surface
         val decoder = PreviewDecoder(surface)
+        decoder.onLargeStream = { requestLiveView(p, decoder) }
         previewDecoder = decoder
         decoder.start()
         p.streamListener = { packet -> decoder.feed(packet) }
         Log.d(TAG, "startPreview decoder=${System.identityHashCode(decoder)} surface=${System.identityHashCode(surface)}")
-        scope.launch {
-            // Give the camera a moment to tear down any previous stream first.
-            runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
-            kotlinx.coroutines.delay(400)
-            // Live-view flow: makes X4/X5 stream 1920x960@30 instead of 2656x1328.
-            enterLiveView(p)
-            if (previewDecoder !== decoder) return@launch
-            p.command(MessageCode.START_LIVE_STREAM, CameraCommands.startPreviewPayload(), 8_000)
-                .onSuccess { AppState.update { it.copy(message = "Preview stream requested") } }
-                .onFailure { e ->
-                    Log.e(TAG, "START_LIVE_STREAM failed", e)
-                    AppState.update { it.copy(message = "Preview failed: ${friendlyError(e.message)}") }
-                }
-        }
+        beginPreviewStream(p, decoder, announce = true, delayMs = 400)
     }
 
     fun stopPreview() {
@@ -475,11 +519,126 @@ object CameraManager {
         previewDecoder?.stop()
         previewDecoder = null
         previewSurface = null
+        previewJob?.cancel(); previewJob = null
+        watchdogJob?.cancel(); watchdogJob = null
+        liveViewJob?.cancel(); liveViewJob = null
         if (sendStop && p != null && p.isConnected) {
+            val hadLiveView = liveViewActive
             scope.launch {
                 runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 3_000) }
-                exitLiveView(p)
+                // Only touch the camera's mode when this preview session entered live-view;
+                // in normal (single-lens) mode the camera mode is left exactly as it was.
+                if (hadLiveView) leaveLiveView(p) else resetLiveViewState()
             }
+        }
+    }
+
+    /**
+     * Start the preview stream. The camera's lens mode decides the flow:
+     * - 360° dual-lens (focus_sensor == 3): enter live-view so the camera outputs
+     *   1920x960@30 instead of the oversized 2656x1328 stream.
+     * - single-lens: never change the camera mode; stream normally (the camera outputs
+     *   1024x576 directly). If the camera is in photo mode (which sends no stream) the
+     *   no-stream watchdog switches it back to normal video while keeping single-lens.
+     * For cameras without focus_sensor the decoder falls back to stream-size detection.
+     */
+    private fun beginPreviewStream(p: CameraProtocol, decoder: PreviewDecoder, announce: Boolean, delayMs: Long = 300) {
+        previewJob?.cancel()
+        watchdogJob?.cancel()
+        previewJob = scope.launch {
+            val state = if (liveViewActive) null else readCameraState(p)
+            val dualLens = state?.focusSensor?.let { (it and 3) == 3 } == true
+            if (dualLens && !liveViewActive) {
+                savedPhotoSubMode = state?.photoSubMode
+                savedVideoSubMode = state?.videoSubMode
+                liveViewActive = true
+                liveViewAttempts = 1
+                Log.d(TAG, "camera is in 360 dual-lens mode; using live-view preview")
+                runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
+                kotlinx.coroutines.delay(delayMs)
+                if (previewDecoder !== decoder || !p.isConnected) return@launch
+                enterLiveView(p)
+                if (previewDecoder !== decoder || !p.isConnected) return@launch
+                startStreamNow(p, decoder, announce)
+                return@launch
+            }
+            runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
+            kotlinx.coroutines.delay(delayMs)
+            if (previewDecoder !== decoder || !p.isConnected) return@launch
+            startStreamNow(p, decoder, announce)
+            scheduleNoStreamRecovery(p, decoder)
+        }
+    }
+
+    private suspend fun startStreamNow(p: CameraProtocol, decoder: PreviewDecoder, announce: Boolean) {
+        p.command(MessageCode.START_LIVE_STREAM, CameraCommands.startPreviewPayload(), 8_000)
+            .onSuccess {
+                if (announce) AppState.update { it.copy(message = "Preview stream requested") }
+            }
+            .onFailure { e ->
+                Log.e(TAG, "START_LIVE_STREAM failed", e)
+                if (announce) AppState.update { it.copy(message = "Preview failed: ${friendlyError(e.message)}") }
+            }
+    }
+
+    /**
+     * If the camera accepted START_LIVE_STREAM but sends no video for a while, it is in
+     * a shooting mode that does not stream normally (single-lens photo mode). Switch it
+     * back to normal video mode — which keeps the lens mode — and retry the stream.
+     */
+    private fun scheduleNoStreamRecovery(p: CameraProtocol, decoder: PreviewDecoder) {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            kotlinx.coroutines.delay(2_800)
+            if (previewDecoder !== decoder || !p.isConnected || liveViewActive) return@launch
+            if (decoder.hasSeenSps()) return@launch
+            Log.d(TAG, "no preview stream received; switching camera back to normal video mode")
+            runCatching { p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetVideoSubMode(0), 2_000) }
+            runCatching {
+                p.command(
+                    MessageCode.SET_PHOTOGRAPHY_OPTIONS,
+                    CameraCommands.buildSetFunctionMode(CameraCommands.FUNCTION_MODE_NORMAL_VIDEO),
+                    2_000,
+                )
+            }
+            kotlinx.coroutines.delay(400)
+            if (previewDecoder !== decoder || !p.isConnected || liveViewActive) return@launch
+            runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
+            kotlinx.coroutines.delay(300)
+            if (previewDecoder !== decoder || !p.isConnected || liveViewActive) return@launch
+            startStreamNow(p, decoder, announce = false)
+        }
+    }
+
+    /**
+     * Called from the decoder thread when the normal stream exceeds 1080p (360° mode).
+     * Only in this case is the camera switched to the live-view flow so it outputs
+     * 1920x960@30, which the watch's hardware decoder handles at full frame rate.
+     */
+    private fun requestLiveView(p: CameraProtocol, decoder: PreviewDecoder) {
+        if (previewDecoder !== decoder) return
+        if (liveViewJob?.isActive == true) return
+        if (liveViewAttempts >= 2) return
+        liveViewJob = scope.launch {
+            if (previewDecoder !== decoder || !p.isConnected) return@launch
+            watchdogJob?.cancel()
+            liveViewAttempts++
+            if (!liveViewActive) {
+                // Remember the camera's shooting mode so leaving preview restores it.
+                val state = readCameraState(p)
+                savedPhotoSubMode = state?.photoSubMode
+                savedVideoSubMode = state?.videoSubMode
+                liveViewActive = true
+            }
+            Log.d(TAG, "normal stream exceeds 1080p; entering live-view mode (attempt $liveViewAttempts)")
+            runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
+            kotlinx.coroutines.delay(300)
+            if (previewDecoder !== decoder || !p.isConnected) return@launch
+            enterLiveView(p)
+            if (previewDecoder !== decoder || !p.isConnected) return@launch
+            decoder.allowLiveViewRequestAgain()
+            p.command(MessageCode.START_LIVE_STREAM, CameraCommands.startPreviewPayload(), 8_000)
+                .onFailure { e -> Log.e(TAG, "live-view stream restart failed", e) }
         }
     }
 
@@ -503,29 +662,98 @@ object CameraManager {
         kotlinx.coroutines.delay(300)
     }
 
-    /** Leave live-view mode and restore the camera's normal function mode. */
-    private suspend fun exitLiveView(p: CameraProtocol, functionMode: Int = CameraCommands.FUNCTION_MODE_NORMAL_VIDEO) {
+    /**
+     * Leave live-view mode. With [functionMode] set, force that function mode (recording
+     * or photo capture); otherwise restore the mode saved before live-view was entered.
+     * Only valid when [liveViewActive] is true — normal previews never touch camera mode.
+     */
+    private suspend fun leaveLiveView(p: CameraProtocol, functionMode: Int? = null) {
+        if (!liveViewActive) return
+        liveViewActive = false
+        val photo = savedPhotoSubMode
+        val video = savedVideoSubMode
+        savedPhotoSubMode = null
+        savedVideoSubMode = null
+        liveViewAttempts = 0
         if (!p.isConnected) return
-        runCatching {
-            p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetVideoSubMode(0), 2_000)
+        if (functionMode != null) {
+            runCatching { p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetVideoSubMode(0), 2_000) }
+            runCatching {
+                p.command(MessageCode.SET_PHOTOGRAPHY_OPTIONS, CameraCommands.buildSetFunctionMode(functionMode), 2_000)
+            }
+            if (functionMode == CameraCommands.FUNCTION_MODE_NORMAL_IMAGE) {
+                runCatching {
+                    p.command(
+                        MessageCode.SET_OPTIONS,
+                        CameraCommands.buildSetPhotoSubMode(CameraCommands.PHOTO_SUB_MODE_SINGLE),
+                        2_000,
+                    )
+                }
+            }
+            return
         }
+        val wasPhoto = photo != null && photo != 100
+        val restoreVideoSub = if (wasPhoto) 0 else (video?.takeIf { it != CameraCommands.VIDEO_SUB_MODE_LIVEVIEW } ?: 0)
+        runCatching { p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetVideoSubMode(restoreVideoSub), 2_000) }
         runCatching {
-            p.command(MessageCode.SET_PHOTOGRAPHY_OPTIONS, CameraCommands.buildSetFunctionMode(functionMode), 2_000)
+            p.command(
+                MessageCode.SET_PHOTOGRAPHY_OPTIONS,
+                CameraCommands.buildSetFunctionMode(
+                    if (wasPhoto) CameraCommands.FUNCTION_MODE_NORMAL_IMAGE else CameraCommands.FUNCTION_MODE_NORMAL_VIDEO,
+                ),
+                2_000,
+            )
+        }
+        if (wasPhoto && photo != null) {
+            runCatching { p.command(MessageCode.SET_OPTIONS, CameraCommands.buildSetPhotoSubMode(photo), 2_000) }
         }
     }
 
-    /** Re-enter live-view mode and restart the preview stream after capture. */
-    private fun restartLiveViewPreview(p: CameraProtocol) {
+    /** Restart the preview stream after capture; the decoder re-selects live-view if needed. */
+    private fun restartPreviewStream(p: CameraProtocol) {
+        val decoder = previewDecoder ?: return
         if (previewSurface == null) return
-        scope.launch {
-            if (!p.isConnected) return@launch
-            runCatching { p.command(MessageCode.STOP_LIVE_STREAM, CameraCommands.STOP_PREVIEW_PAYLOAD, 2_000) }
-            kotlinx.coroutines.delay(300)
-            enterLiveView(p)
-            if (previewSurface == null || !p.isConnected) return@launch
-            p.command(MessageCode.START_LIVE_STREAM, CameraCommands.startPreviewPayload(), 8_000)
-                .onFailure { e -> Log.e(TAG, "restart preview failed", e) }
+        if (!p.isConnected) return
+        beginPreviewStream(p, decoder, announce = false, delayMs = 300)
+    }
+
+    /** Reads photo/video sub modes and the active lens sensor bitmask; null on failure. */
+    private suspend fun readCameraState(p: CameraProtocol): CameraState? {
+        if (!p.isConnected) return null
+        val resp = p.command(
+            MessageCode.GET_OPTIONS,
+            CameraMessages.buildGetOptions(
+                intArrayOf(OptionType.PHOTO_SUB_MODE, OptionType.VIDEO_SUB_MODE, OptionType.FOCUS_SENSOR),
+            ),
+            1_500,
+        ).getOrNull() ?: return null
+        var photo: Int? = null
+        var video: Int? = null
+        var focus: Int? = null
+        for (f in Proto.decodeFields(resp.payload)) {
+            if (f.number == 2 && f.wireType == Proto.WIRE_BYTES) {
+                for (o in Proto.decodeFields(f.bytes)) {
+                    if (o.wireType == Proto.WIRE_VARINT) {
+                        when (o.number) {
+                            OptionType.PHOTO_SUB_MODE -> photo = o.longValue.toInt()
+                            OptionType.VIDEO_SUB_MODE -> video = o.longValue.toInt()
+                            OptionType.FOCUS_SENSOR -> focus = o.longValue.toInt()
+                        }
+                    }
+                }
+            }
         }
+        return CameraState(photo, video, focus)
+    }
+
+    private fun resetLiveViewState() {
+        liveViewActive = false
+        savedPhotoSubMode = null
+        savedVideoSubMode = null
+        liveViewAttempts = 0
+        previewJob?.cancel(); previewJob = null
+        watchdogJob?.cancel(); watchdogJob = null
+        liveViewJob?.cancel(); liveViewJob = null
     }
 
     // --------------------------------------------------------------- internal
@@ -535,6 +763,7 @@ object CameraManager {
         if (protocol == null && !AppState.state.value.connected) return
         previewDecoder?.stop(); previewDecoder = null
         previewSurface = null
+        resetLiveViewState()
         protocol = null
         AppState.update {
             it.copy(

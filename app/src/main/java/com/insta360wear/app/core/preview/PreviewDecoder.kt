@@ -48,6 +48,24 @@ class PreviewDecoder(private val surface: Surface) {
     private var otherNeg = 0L
     private var inTimeout = 0L
 
+    /**
+     * Invoked once when the incoming stream exceeds the watch's 1080p hardware
+     * decoder limit (e.g. the 2656x1328 360° normal preview). The owner is expected
+     * to switch the camera into live-view mode and restart the stream; until a
+     * small stream arrives the decoder drops all frames and never creates a codec.
+     */
+    @Volatile var onLargeStream: (() -> Unit)? = null
+    @Volatile private var sawSps = false
+    private var awaitingLiveView = false
+    private var liveViewNotified = false
+
+    fun hasSeenSps(): Boolean = sawSps
+
+    /** Lets the decoder request live-view again if the restarted stream is still too large. */
+    fun allowLiveViewRequestAgain() {
+        liveViewNotified = false
+    }
+
     fun start() {
         if (running) return
         running = true
@@ -136,6 +154,25 @@ class PreviewDecoder(private val surface: Surface) {
             }
             when (h264Type) {
                 7 -> {
+                    sawSps = true
+                    val size = avcSpsSizeOrNull(nal)
+                    val tooBig = size != null && size.first.toLong() * size.second > 1920L * 1088L
+                    if (tooBig && onLargeStream != null) {
+                        // The camera is streaming a >1080p picture (360° normal preview).
+                        // Do not configure a software decoder for it; ask the owner to
+                        // switch to live-view and wait for a small SPS instead.
+                        awaitingLiveView = true
+                        pending.clear()
+                        pendingHasVcl = false
+                        if (!liveViewNotified) {
+                            liveViewNotified = true
+                            Log.d(tag, "stream ${size!!.first}x${size.second} exceeds 1080p; requesting live-view")
+                            onLargeStream?.invoke()
+                        }
+                        continue
+                    }
+                    awaitingLiveView = false
+                    liveViewNotified = false
                     sps?.let { old ->
                         if (!old.contentEquals(nal)) {
                             val (nw, nh) = avcSpsSize(nal)
@@ -155,6 +192,8 @@ class PreviewDecoder(private val surface: Surface) {
                     continue
                 }
             }
+            // While waiting for the live-view stream, drop everything from the oversized stream.
+            if (awaitingLiveView) continue
             val isVcl: Boolean
             val startsPicture: Boolean
             if (mime == "video/hevc" || (vps != null)) {
@@ -184,6 +223,7 @@ class PreviewDecoder(private val surface: Surface) {
     }
 
     private fun emitFrame() {
+        if (awaitingLiveView) { pending.clear(); pendingHasVcl = false; return }
         if (pending.isEmpty()) { pendingHasVcl = false; return }
         val isHevc = vps != null || (sps?.let { hevcOrNull(it) } == true)
         val hasIdr = if (isHevc) {
@@ -432,6 +472,11 @@ class PreviewDecoder(private val surface: Surface) {
 
     /** Minimal H.264 SPS parser returning coded width/height (after cropping). */
     private fun avcSpsSize(sps: ByteArray): Pair<Int, Int> {
+        return avcSpsSizeOrNull(sps) ?: Pair(2656, 1328)
+    }
+
+    /** Same as [avcSpsSize] but returns null when the SPS cannot be parsed. */
+    private fun avcSpsSizeOrNull(sps: ByteArray): Pair<Int, Int>? {
         return try {
             val r = BitReader(rbsp(sps, 1))
             val profile = r.u(8); r.u(8); r.u(8); r.ue()
@@ -467,7 +512,7 @@ class PreviewDecoder(private val surface: Surface) {
             val height = (2 - frameMbsOnly) * hMap * 16 - (cropT + cropB) * cropUnitY
             Pair(width, height)
         } catch (_: Throwable) {
-            Pair(2656, 1328)
+            null
         }
     }
 
