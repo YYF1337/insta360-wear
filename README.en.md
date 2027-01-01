@@ -6,17 +6,14 @@ Untested on other devices; issues may occur. Feedback via [issues](https://githu
 
 Kotlin + Jetpack Compose, no official SDK / no native libraries — a minimal wrist-based Insta360 client for 32-bit, low-version Android devices.
 
+## Specs
+
 | Metric | Value |
 | --- | --- |
 | Official package size | 1.6 GB+ |
 | Release APK size | **1.46 MiB (1.53 MB)** |
 | Size relative to official package | **0.10%** (vs 1.6 GB) |
 | Size reduction | **99.90%** |
-
-## Specs
-
-| Item | Value |
-| --- | --- |
 | minSdk / targetSdk / compileSdk | 27 / 35 / 35 |
 | ABI | `armeabi-v7a` |
 
