@@ -23,6 +23,10 @@ Tested with an **OPPO Watch SE (OWW213)** and an **Insta360 X5**. Features vary 
 
 ## Screens
 
+| Home | Me | Album |
+| :---: | :---: | :---: |
+| ![Connect a camera and browse sample photos](docs/watch/home-en.png) | ![Device management and theme settings](docs/watch/me-en.png) | ![Six sample photos in the local album](docs/watch/album-en.png) |
+
 | Camera settings | Album search | Crop |
 | :---: | :---: | :---: |
 | ![Lens selection and shutter timer](docs/watch/lens.png) | ![Search by date and download status](docs/watch/search.png) | ![Crop a sailboat photo to a 3:4 portrait frame](docs/watch/crop.png) |
@@ -39,3 +43,5 @@ sh gradlew :app:assembleRelease
 ## License
 
 MIT + NO CLAUDE License (`MITNC-1.0`)
+
+**Want more features on your phone?** Try [Insta360 Lite](https://github.com/YYF1337/insta360-lite).

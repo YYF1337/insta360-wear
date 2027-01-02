@@ -23,6 +23,10 @@
 
 ## 界面
 
+| 首页 | 我的 | 相册 |
+| :---: | :---: | :---: |
+| ![连接相机和浏览示例图片](docs/watch/home.png) | ![设备管理和主题设置](docs/watch/me.png) | ![本地相册中的六张示例图片](docs/watch/album.png) |
+
 | 拍摄设置 | 相册搜索 | 画面裁切 |
 | :---: | :---: | :---: |
 | ![切换镜头和设置倒计时](docs/watch/lens.png) | ![按日期和下载状态查找作品](docs/watch/search.png) | ![将帆船照片裁成 3:4 竖幅](docs/watch/crop.png) |
@@ -39,3 +43,5 @@ sh gradlew :app:assembleRelease
 ## 许可证
 
 MIT + NO CLAUDE License（`MITNC-1.0`）
+
+**需要手机上、更多功能的 APP？** 试试 [Insta360 Lite](https://github.com/YYF1337/insta360-lite)。
