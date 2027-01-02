@@ -27,21 +27,21 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Prepare release signing (if RELEASE_KEYSTORE_BASE64 is set)
+      - name: Prepare release signing
         env:
           KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
-            printf "storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
-              "$RUNNER_TEMP/release.jks" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
-            echo "Release signing configured from GitHub Secrets."
-          else
-            echo "No RELEASE_KEYSTORE_BASE64 secret; will build unsigned and apply a CI test signature."
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$STORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "Release signing secrets are missing." >&2
+            exit 1
           fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          printf "storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n" \
+            "$RUNNER_TEMP/release.jks" "$STORE_PASSWORD" "$KEY_ALIAS" "$KEY_PASSWORD" > keystore.properties
+          echo "Release signing configured from GitHub Secrets."
 
       - name: Build Release APK
         run: |
@@ -49,27 +49,14 @@ jobs:
           ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --console=plain
 
       - name: Package installable APK
-        id: pkg
         run: |
           SIGNED=app/build/outputs/apk/release/app-release.apk
-          UNSIGNED=app/build/outputs/apk/release/app-release-unsigned.apk
-          mkdir -p out
-          if [ -f "$SIGNED" ]; then
-            cp "$SIGNED" out/insta360-wear-release.apk
-            echo "asset_name=insta360-wear-release.apk" >> "$GITHUB_OUTPUT"
-          else
-            BUILD_TOOLS_DIR=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-            TEST_KEY="$RUNNER_TEMP/ci-test.jks"
-            keytool -genkeypair -keystore "$TEST_KEY" -storetype JKS -alias androiddebugkey \
-              -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
-              -dname "CN=CI Test,O=InstaWear CI" >/dev/null 2>&1
-            "$BUILD_TOOLS_DIR/zipalign" -f -p 4 "$UNSIGNED" "$RUNNER_TEMP/aligned.apk"
-            "$BUILD_TOOLS_DIR/apksigner" sign \
-              --ks "$TEST_KEY" --ks-key-alias androiddebugkey \
-              --ks-pass pass:android --key-pass pass:android \
-              --out out/insta360-wear-ci.apk "$RUNNER_TEMP/aligned.apk"
-            echo "asset_name=insta360-wear-ci.apk" >> "$GITHUB_OUTPUT"
+          if [ ! -f "$SIGNED" ]; then
+            echo "Signed release APK not found: $SIGNED" >&2
+            exit 1
           fi
+          mkdir -p out
+          cp "$SIGNED" out/insta360-wear-release.apk
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
@@ -88,7 +75,7 @@ jobs:
             TAG="$(git rev-parse --short=7 HEAD)"
             TITLE="${TAG}"
           fi
-          echo "Publishing tag=${TAG} title=${TITLE} asset=${{ steps.pkg.outputs.asset_name }}"
+          echo "Publishing tag=${TAG} title=${TITLE} asset=insta360-wear-release.apk"
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$TITLE"
           elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -96,4 +83,4 @@ jobs:
           else
             gh release create "$TAG" --title "$TITLE" --target main --generate-notes
           fi
-          gh release upload "$TAG" "out/${{ steps.pkg.outputs.asset_name }}" --clobber
+          gh release upload "$TAG" "out/insta360-wear-release.apk" --clobber
