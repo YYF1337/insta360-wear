@@ -44,4 +44,6 @@ sh gradlew :app:assembleRelease
 
 MIT + NO CLAUDE License（`MITNC-1.0`）
 
+---
+
 **需要手机上、更多功能的 APP？** 试试 [Insta360 Lite](https://github.com/YYF1337/insta360-lite)。
