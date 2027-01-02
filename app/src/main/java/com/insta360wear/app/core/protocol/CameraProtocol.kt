@@ -1,260 +1,181 @@
 package com.insta360wear.app.core.protocol
 
-import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.IOException
-import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.InetAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 class CameraCommandException(val code: Int, val body: ByteArray) :
-    IOException("camera command failed (code=$code)")
+    IOException("Camera rejected the command ($code)")
 
-/**
- * Insta360 camera control channel over TCP (default port 6666).
- *
- * Packet layout on the wire:
- *   [4B total length LE][payload]
- * payload:
- *   sync      06 00 00 "syNceNdinS"
- *   keepalive 05 00 00                         (every 2 s)
- *   command   04 00 00 [code:2 LE] 02 [seq:3 LE] 80 00 00 [protobuf]
- *   response  04 00 00 [code:2 LE] 02 [seq:3 LE] [flags:2]   [protobuf]
- *   stream    01 00 00 ...
- */
+interface CameraChannel {
+    val isConnected: Boolean
+    suspend fun command(code: Int, payload: ByteArray = byteArrayOf(), timeoutMs: Long = 5000): Result<CameraProtocol.Response>
+}
+
+/** A new session owns its own socket, waiters, handshake and heartbeat on every attempt. */
 class CameraProtocol(
     val host: String,
-    val port: Int = 6666,
+    val port: Int = DEFAULT_PORT,
+    private val createSocket: () -> Socket = { Socket() },
+    private val resolve: (String) -> InetAddress = InetAddress::getByName,
     private val onDisconnected: (String) -> Unit = {},
-) {
+) : CameraChannel {
     data class Response(val code: Int, val seq: Int, val payload: ByteArray)
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val pending = ConcurrentHashMap<Int, CompletableDeferred<Response>>()
-    private val sendLock = Any()
-    private val seqGen = AtomicInteger(0)
-    private val streamLogged = AtomicInteger(0)
-    private val otherLogged = AtomicInteger(0)
+    private class Session(val socket: Socket) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val pending = ConcurrentHashMap<Int, CompletableDeferred<Response>>()
+        val handshake = CompletableDeferred<Boolean>()
+        val sequence = AtomicInteger()
+        lateinit var out: OutputStream
+        @Volatile var ready = false
 
-    @Volatile
-    private var socket: Socket? = null
-    private var input: DataInputStream? = null
-    private var output: OutputStream? = null
-    private var readJob: Job? = null
-    private var keepAliveJob: Job? = null
+        fun send(payload: ByteArray) = synchronized(out) {
+            out.write(CameraFrames.encode(payload))
+            out.flush()
+        }
 
-    @Volatile
-    var isConnected: Boolean = false
-        private set
-
-    @Volatile
-    var streamListener: ((ByteArray) -> Unit)? = null
-
-    suspend fun open(connectTimeoutMs: Int = 4000): Result<Unit> = withContext(Dispatchers.IO) {
-        runCatching {
-            closeInternal()
-            val s = Socket()
-            try {
-                s.connect(InetSocketAddress(host, port), connectTimeoutMs)
-            } catch (t: Throwable) {
-                runCatching { s.close() }
-                throw IOException("connect $host:$port failed: ${t.message}", t)
-            }
-            s.tcpNoDelay = true
-            socket = s
-            input = DataInputStream(BufferedInputStream(s.getInputStream()))
-            output = BufferedOutputStream(s.getOutputStream())
-            isConnected = true
-            sendRaw(SYNC)
-            sendRaw(KEEPALIVE)
-            readJob = scope.launch { readLoop(s, input!!) }
-            keepAliveJob = scope.launch {
-                while (isActive && isConnected) {
-                    delay(KEEPALIVE_INTERVAL_MS)
-                    runCatching { sendRaw(KEEPALIVE) }
-                }
-            }
+        fun close() {
+            ready = false
+            scope.cancel()
+            runCatching { socket.close() }
+            handshake.complete(false)
+            pending.values.forEach { it.completeExceptionally(IOException("Disconnected")) }
+            pending.clear()
         }
     }
+
+    @Volatile private var session: Session? = null
+    @Volatile var streamListener: ((ByteArray) -> Unit)? = null
+    override val isConnected get() = session?.ready == true
 
     suspend fun openWithHandshake(timeoutMs: Long = 4000): Result<Unit> {
-        val openResult = open()
-        if (openResult.isFailure) return openResult
-        // The camera echoes the sync packet; wait for any inbound bytes to confirm liveness.
-        val confirmed = withTimeoutOrNull(timeoutMs) {
-            while (isConnected) {
-                if (lastRxAt > 0L) return@withTimeoutOrNull true
-                delay(20)
+        close()
+        val s = try {
+            Session(createSocket())
+        } catch (e: IOException) {
+            return Result.failure(e)
+        }
+        session = s
+        return try {
+            withContext(Dispatchers.IO) {
+                s.socket.connect(InetSocketAddress(resolve(host), port), timeoutMs.coerceIn(1, 30000).toInt())
+                s.socket.tcpNoDelay = true
+                s.out = s.socket.getOutputStream()
+                val input = DataInputStream(BufferedInputStream(s.socket.getInputStream(), 32 * 1024))
+                s.send(CameraFrames.sync)
+                s.send(CameraFrames.heartbeat)
+                s.scope.launch { readLoop(s, input) }
+                s.scope.launch {
+                    while (isActive) {
+                        delay(2000)
+                        try {
+                            s.send(CameraFrames.heartbeat)
+                        } catch (e: IOException) {
+                            lost(s, e)
+                            break
+                        }
+                    }
+                }
             }
-            false
-        } ?: false
-        return if (confirmed) {
+            if (withTimeoutOrNull(timeoutMs) { s.handshake.await() } != true) {
+                throw SocketTimeoutException("Camera handshake timed out")
+            }
+            synchronized(this) {
+                if (session !== s) throw IOException("Disconnected")
+                s.ready = true
+            }
             Result.success(Unit)
-        } else {
-            closeInternal()
-            Result.failure(IOException("camera did not answer the handshake"))
+        } catch (e: Exception) {
+            detach(s)
+            if (e is CancellationException) throw e
+            Result.failure(e)
         }
     }
 
-    suspend fun command(code: Int, payload: ByteArray, timeoutMs: Long = 5000): Result<Response> {
-        if (!isConnected) return Result.failure(IOException("not connected"))
-        val seq = seqGen.getAndIncrement() and 0xFFFFFF
+    override suspend fun command(code: Int, payload: ByteArray, timeoutMs: Long): Result<Response> {
+        val s = session?.takeIf { it.ready } ?: return Result.failure(IOException("Disconnected"))
+        val seq = s.sequence.getAndIncrement() and 0xFFFFFF
         val deferred = CompletableDeferred<Response>()
-        pending[seq] = deferred
-        val header = ByteArray(12)
-        header[0] = 0x04
-        header[1] = 0x00
-        header[2] = 0x00
-        header[3] = (code and 0xFF).toByte()
-        header[4] = ((code ushr 8) and 0xFF).toByte()
-        header[5] = 0x02
-        header[6] = (seq and 0xFF).toByte()
-        header[7] = ((seq ushr 8) and 0xFF).toByte()
-        header[8] = ((seq ushr 16) and 0xFF).toByte()
-        header[9] = 0x80.toByte()
-        header[10] = 0x00
-        header[11] = 0x00
-        Log.d(TAG, "tx code=$code seq=$seq len=${payload.size} hex=${hex(payload)}")
-        val packet = ByteArray(12 + payload.size)
-        System.arraycopy(header, 0, packet, 0, 12)
-        System.arraycopy(payload, 0, packet, 12, payload.size)
+        s.pending[seq] = deferred
         return try {
-            withContext(Dispatchers.IO) { sendRaw(packet) }
-            val response = withTimeoutOrNull(timeoutMs) { deferred.await() }
-            Log.d(TAG, "cmd code=$code seq=$seq resp=${response?.code}")
-            if (response == null) {
-                pending.remove(seq)
-                Result.failure(IOException("command $code timed out"))
-            } else if (response.code == 200) {
-                Result.success(response)
-            } else {
-                Result.failure(CameraCommandException(response.code, response.payload))
+            withContext(Dispatchers.IO) {
+                if (session !== s) throw IOException("Disconnected")
+                s.send(CameraFrames.message(code, seq, payload))
             }
-        } catch (t: Throwable) {
-            pending.remove(seq)
-            Result.failure(t)
+            val response = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                ?: return Result.failure(SocketTimeoutException("Camera command timed out"))
+            if (response.code == 200) Result.success(response)
+            else Result.failure(CameraCommandException(response.code, response.payload))
+        } catch (e: IOException) {
+            lost(s, e)
+            Result.failure(e)
+        } finally {
+            s.pending.remove(seq, deferred)
         }
     }
 
     fun close() {
-        closeInternal()
+        session?.let { detach(it) }
     }
 
-    private fun closeInternal() {
-        val wasConnected = isConnected
-        isConnected = false
-        keepAliveJob?.cancel(); keepAliveJob = null
-        readJob?.cancel(); readJob = null
-        runCatching { socket?.close() }
-        socket = null; input = null; output = null
-        failPending("disconnected")
-        if (wasConnected) onDisconnected("disconnected")
-    }
-
-    private fun failPending(reason: String) {
-        val keys = pending.keys.toList()
-        keys.forEach { k -> pending.remove(k)?.completeExceptionally(IOException(reason)) }
-    }
-
-    private fun sendRaw(payload: ByteArray) {
-        synchronized(sendLock) {
-            val out = output ?: throw IOException("not connected")
-            val total = payload.size + 4
-            val frame = ByteArray(4)
-            frame[0] = (total and 0xFF).toByte()
-            frame[1] = ((total ushr 8) and 0xFF).toByte()
-            frame[2] = ((total ushr 16) and 0xFF).toByte()
-            frame[3] = ((total ushr 24) and 0xFF).toByte()
-            out.write(frame)
-            out.write(payload)
-            out.flush()
+    private fun detach(s: Session): Boolean {
+        val notify = synchronized(this) {
+            if (session !== s) return false
+            session = null
+            s.ready
         }
+        s.close()
+        return notify
     }
 
-    @Volatile
-    private var lastRxAt: Long = 0L
+    private fun lost(s: Session, e: IOException) {
+        if (detach(s)) onDisconnected(e.message ?: "Connection lost")
+    }
 
-    private suspend fun readLoop(s: Socket, inp: DataInputStream) {
+    private suspend fun readLoop(s: Session, input: DataInputStream) {
         try {
-            while (scope.isActive && isConnected && !s.isClosed) {
-                val total = readIntLe(inp)
-                if (total < 4 || total > 8 * 1024 * 1024) throw IOException("bad packet length $total")
-                val payload = ByteArray(total - 4)
-                inp.readFully(payload)
-                lastRxAt = System.currentTimeMillis()
-                handlePacket(payload)
+            while (session === s) {
+                currentCoroutineContext().ensureActive()
+                val packet = CameraFrames.read(input)
+                when {
+                    CameraFrames.isType(packet, 1) -> {
+                        s.handshake.complete(true)
+                        if (session === s) streamListener?.invoke(packet)
+                    }
+                    CameraFrames.isType(packet, 4) -> {
+                        s.handshake.complete(true)
+                        CameraFrames.response(packet)?.let { s.pending.remove(it.seq)?.complete(it) }
+                    }
+                    CameraFrames.isType(packet, 5) || CameraFrames.isType(packet, 6) -> s.handshake.complete(true)
+                }
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "readLoop ended: ${t.javaClass.simpleName}: ${t.message}")
-            if (isConnected && socket === s) {
-                isConnected = false
-                runCatching { s.close() }
-                keepAliveJob?.cancel(); keepAliveJob = null
-                failPending("connection lost")
-                onDisconnected(t.message ?: "connection lost")
-            }
+        } catch (e: IOException) {
+            lost(s, e)
         }
-    }
-
-    private fun handlePacket(p: ByteArray) {
-        if (p.size >= 3 && p[0] == 0x01.toByte() && p[1] == 0x00.toByte() && p[2] == 0x00.toByte()) {
-            val n = streamLogged.getAndIncrement()
-            if (n < 6) Log.d(TAG, "stream #$n size=${p.size} head=${hex(p.copyOfRange(0, minOf(p.size, 40)))}")
-            streamListener?.invoke(p)
-            return
-        }
-        if (p.size < 3 || p[0] != 0x04.toByte()) {
-            val n = otherLogged.getAndIncrement()
-            if (n < 6) Log.d(TAG, "other pkt size=${p.size} head=${hex(p.copyOfRange(0, minOf(p.size, 40)))}")
-            return
-        }
-        if (p.size >= 3 && p[0] == 0x04.toByte() && p[1] == 0x00.toByte() && p[2] == 0x00.toByte() && p.size >= 12) {
-            val code = (p[3].toInt() and 0xFF) or ((p[4].toInt() and 0xFF) shl 8)
-            val seq = (p[6].toInt() and 0xFF) or ((p[7].toInt() and 0xFF) shl 8) or ((p[8].toInt() and 0xFF) shl 16)
-            val body = p.copyOfRange(12, p.size)
-            Log.d(TAG, "rx code=$code seq=$seq len=${body.size} hex=${hex(body)}")
-            pending.remove(seq)?.complete(Response(code, seq, body))
-        }
-    }
-
-    private fun hex(b: ByteArray): String {
-        val sb = StringBuilder()
-        for (i in 0 until minOf(b.size, 64)) sb.append(String.format("%02x", b[i]))
-        return sb.toString()
-    }
-
-    private fun readIntLe(inp: InputStream): Int {
-        val b = ByteArray(4)
-        var off = 0
-        while (off < 4) {
-            val n = inp.read(b, off, 4 - off)
-            if (n < 0) throw IOException("EOF")
-            off += n
-        }
-        return (b[0].toInt() and 0xFF) or ((b[1].toInt() and 0xFF) shl 8) or
-            ((b[2].toInt() and 0xFF) shl 16) or ((b[3].toInt() and 0xFF) shl 24)
     }
 
     companion object {
-        private const val TAG = "InstaWearProto"
         const val DEFAULT_PORT = 6666
-        private const val KEEPALIVE_INTERVAL_MS = 2000L
-        private val SYNC = byteArrayOf(0x06, 0x00, 0x00) + "syNceNdinS".toByteArray(Charsets.US_ASCII)
-        private val KEEPALIVE = byteArrayOf(0x05, 0x00, 0x00)
     }
 }

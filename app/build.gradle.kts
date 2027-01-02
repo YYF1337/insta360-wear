@@ -14,12 +14,19 @@ android {
         applicationId = "com.insta360wear.app"
         minSdk = 27
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
+        resourceConfigurations.addAll(listOf("en", "zh"))
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            abiFilters.add("armeabi-v7a")
+            abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a"))
         }
+    }
+
+    // Opt-in field checks use only the camera already selected by the watch owner.
+    if (providers.gradleProperty("wearFieldTest").orNull == "true") {
+        sourceSets.getByName("androidTest").java.srcDir("src/fieldTest/java")
     }
 
     buildTypes {
@@ -29,7 +36,10 @@ android {
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
 
             val keystorePropsFile = rootProject.file("keystore.properties")
-            if (keystorePropsFile.exists()) {
+            if (providers.gradleProperty("wearLocalSigning").orNull == "true") {
+                // Opt-in for in-place R8 builds on a watch originally installed from this development machine.
+                signingConfig = signingConfigs.getByName("debug")
+            } else if (keystorePropsFile.exists()) {
                 val props = Properties().apply {
                     keystorePropsFile.inputStream().use { load(it) }
                 }
@@ -68,7 +78,10 @@ android {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
+    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.androidx.exifinterface)
     implementation(libs.androidx.activity.compose)
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.ui)
@@ -77,4 +90,14 @@ dependencies {
     implementation(libs.androidx.material3)
     implementation(libs.androidx.material.icons.core)
     debugImplementation(libs.androidx.ui.tooling)
+    testImplementation(libs.junit)
+    testImplementation(libs.json)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.ui.test.junit4)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.kotlinx.coroutines.test)
+    constraints {
+        androidTestImplementation(libs.androidx.espresso.idling)
+        androidTestImplementation(libs.jsr305)
+    }
 }

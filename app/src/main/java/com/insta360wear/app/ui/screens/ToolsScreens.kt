@@ -1,94 +1,52 @@
 package com.insta360wear.app.ui.screens
 
-import android.Manifest
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanResult
-import android.content.Context
-import android.content.pm.PackageManager
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
-import android.location.Location
-import android.location.LocationListener
-import android.location.LocationManager
-import android.os.Bundle
-import android.os.Looper
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
+import android.content.Intent
+import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateListOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import com.insta360wear.app.core.ble.BleCameraClient
+import com.insta360wear.app.core.camera.attempt
+import com.insta360wear.app.core.data.BleDeviceUi
 import com.insta360wear.app.core.i18n.tr
-import com.insta360wear.app.ui.components.KButton
-import com.insta360wear.app.ui.components.KKeyValueRow
-import com.insta360wear.app.ui.components.KPanel
-import com.insta360wear.app.ui.components.KText
-import com.insta360wear.app.ui.components.PageShell
+import com.insta360wear.app.core.media.LocalLibrary
+import com.insta360wear.app.core.tools.ActivityTrack
+import com.insta360wear.app.core.tools.TrackGeometry
+import com.insta360wear.app.ui.components.*
 import com.insta360wear.app.ui.theme.LocalAppPalette
+import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.atan2
-import kotlin.math.cos
-import kotlin.math.sin
-import kotlin.math.sqrt
 
 @Composable
 fun LevelGaugeScreen(onBack: () -> Unit) {
-    val ctx = LocalContext.current
     val palette = LocalAppPalette.current
-    var pitch by remember { mutableStateOf(0f) }
-    var roll by remember { mutableStateOf(0f) }
-
-    DisposableEffect(Unit) {
-        val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-        val sensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) ?: sm.getDefaultSensor(Sensor.TYPE_GRAVITY)
-        val listener = object : SensorEventListener {
-            override fun onSensorChanged(event: SensorEvent) {
-                val ax = event.values[0]; val ay = event.values[1]; val az = event.values[2]
-                if (ax != 0f || ay != 0f || az != 0f) {
-                    pitch = Math.toDegrees(atan2(ay.toDouble(), az.toDouble())).toFloat()
-                    roll = Math.toDegrees(atan2(-ax.toDouble(), sqrt((ay * ay + az * az).toDouble()))).toFloat()
-                }
-            }
-            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-        }
-        if (sensor != null) sm.registerListener(listener, sensor, SensorManager.SENSOR_DELAY_UI)
-        onDispose { sm.unregisterListener(listener) }
-    }
-
+    val angles = rememberTilt()
+    val pitch = angles?.first ?: 0f
+    val roll = angles?.second ?: 0f
     PageShell("Level Gauge", onBack) {
+        if (angles == null) {
+            Text(tr("Waiting for the motion sensor"), color = KDim, fontSize = 14.sp)
+            return@PageShell
+        }
         Column(
             Modifier.fillMaxWidth().background(KPanel, RoundedCornerShape(16.dp)).padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -108,8 +66,8 @@ fun LevelGaugeScreen(onBack: () -> Unit) {
                         Offset(c.x + r, c.y),
                         strokeWidth = 1.dp.toPx(),
                     )
-                    val dx = (pitch.coerceIn(-45f, 45f) / 45f) * r * 0.8f
-                    val dy = (roll.coerceIn(-45f, 45f) / 45f) * r * 0.8f
+                    val dx = (-roll.coerceIn(-45f, 45f) / 45f) * r * 0.8f
+                    val dy = (pitch.coerceIn(-45f, 45f) / 45f) * r * 0.8f
                     drawCircle(dot, radius = 8.dp.toPx(), center = Offset(c.x + dx, c.y + dy))
                 }
             }
@@ -131,171 +89,164 @@ fun LevelGaugeScreen(onBack: () -> Unit) {
 @Composable
 fun GpsStatsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
-    val palette = LocalAppPalette.current
-    var hasPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED,
-        )
+    val scope = rememberCoroutineScope()
+    val current by ActivityTrack.state.collectAsState()
+    val stats = current.stats
+    val point = stats.latest
+    val active = current.active
+    var denied by remember { mutableStateOf(false) }
+    var reset by remember { mutableStateOf(false) }
+    var sharing by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf(false) }
+    var shareMessage by remember { mutableStateOf("") }
+    val start = rememberPermissionAction(locationPermissions(), { denied = true }) {
+        denied = false
+        ActivityTrack.start(ctx.applicationContext as android.app.Application)
     }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        hasPermission = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    }
-    var enabled by remember { mutableStateOf(false) }
-    var fixCount by remember { mutableStateOf(0) }
-    var lat by remember { mutableStateOf(0.0) }
-    var lon by remember { mutableStateOf(0.0) }
-    var alt by remember { mutableStateOf(0.0) }
-    var accuracy by remember { mutableStateOf(0f) }
-    var distanceM by remember { mutableStateOf(0.0) }
-    var lastLocation by remember { mutableStateOf<Location?>(null) }
-
-    DisposableEffect(hasPermission) {
-        if (!hasPermission) {
-            launcher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-            return@DisposableEffect onDispose {}
-        }
-        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        val listener = object : LocationListener {
-            override fun onLocationChanged(loc: Location) {
-                fixCount++
-                lat = loc.latitude
-                lon = loc.longitude
-                alt = loc.altitude
-                accuracy = loc.accuracy
-                val prev = lastLocation
-                if (prev != null) distanceM += prev.distanceTo(loc).toDouble()
-                lastLocation = loc
-                enabled = true
-            }
-
-            override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
-            override fun onProviderEnabled(provider: String) {}
-            override fun onProviderDisabled(provider: String) {}
-        }
-        runCatching {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener, Looper.getMainLooper())
-            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, listener, Looper.getMainLooper())
-            }
-        }
-        onDispose {
-            runCatching { lm.removeUpdates(listener) }
+    fun fmt(pattern: String, v: Number) = String.format(Locale.US, pattern, v.toDouble())
+    val directory = File(ctx.filesDir, "tracks")
+    fun save(share: Boolean) {
+        if (sharing) return
+        sharing = true
+        scope.launch {
+            try {
+                val file = attempt { ActivityTrack.export(directory) }.getOrNull()
+                shareMessage = when {
+                    file == null -> "Export failed"
+                    !share -> "GPX saved"
+                    runCatching {
+                        ctx.startActivity(Intent.createChooser(LocalLibrary.share(file, "application/gpx+xml"), null))
+                    }.isSuccess -> "GPX saved"
+                    else -> "GPX saved in files/tracks"
+                }
+            } finally { sharing = false }
         }
     }
-
+    if (history) ActivityHistory(directory, { history = false })
     PageShell("GPS Activity Stats", onBack) {
-        Column(
-            Modifier.fillMaxWidth().background(KPanel, RoundedCornerShape(16.dp)).padding(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Text(tr(if (enabled) "GPS active" else "Waiting for GPS fix"), color = KText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Text(
-                tr(if (hasPermission) "Keep the watch outdoors for a faster fix" else "Location permission is required"),
-                color = palette.textSecondary, fontSize = 12.sp,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                modifier = Modifier.padding(top = 2.dp),
-            )
+        Column(Modifier.fillMaxWidth().background(KPanel, RoundedCornerShape(16.dp)).padding(14.dp),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(tr(when {
+                denied -> "Location permission is required"
+                current.notice.isNotEmpty() -> current.notice
+                else -> "Start an activity"
+            }), color = KText, fontWeight = FontWeight.Bold, fontSize = 16.sp, textAlign = TextAlign.Center)
+            Text(tr("Tracking continues on other pages and pauses when the app leaves the foreground."),
+                color = KDim, fontSize = 12.sp, textAlign = TextAlign.Center, lineHeight = 16.sp, modifier = Modifier.padding(6.dp))
+            Text(fmt("%.2f km", stats.distanceM / 1000), color = KText, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+            Text(timeLabel(stats.elapsedMs), color = LocalAppPalette.current.accentText, fontSize = 16.sp)
+            Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                KButton(if (active) "Pause" else if (point != null) "Resume" else "Start", Modifier.weight(1f),
+                    enabled = !sharing) { if (active) ActivityTrack.pause() else start() }
+                if (point != null) KButton("Reset", Modifier.weight(1f), enabled = !sharing, danger = true) { reset = true }
+            }
         }
-        Spacer(Modifier.height(8.dp))
-        KKeyValueRow("Latitude", if (fixCount > 0) String.format(Locale.US, "%.6f", lat) else "—")
-        KKeyValueRow("Longitude", if (fixCount > 0) String.format(Locale.US, "%.6f", lon) else "—")
-        KKeyValueRow("Altitude", if (fixCount > 0) String.format(Locale.US, "%.1f m", alt) else "—")
-        KKeyValueRow("Accuracy", if (fixCount > 0) String.format(Locale.US, "%.1f m", accuracy) else "—")
-        KKeyValueRow("Fix count", fixCount.toString())
-        KKeyValueRow("Distance", if (distanceM >= 1000) String.format(Locale.US, "%.2f km", distanceM / 1000) else String.format(Locale.US, "%.0f m", distanceM))
+        if (point != null) {
+            val route = remember(stats) { ActivityTrack.route() }
+            if (route != null) RouteMap(route)
+        }
+        if (denied || current.notice == "No location provider enabled") {
+            KButton("Settings", Modifier.fillMaxWidth()) {
+                if (denied) appSettings(ctx)
+                else runCatching { ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)) }
+            }
+        }
+        if (point != null && !active) {
+            KButton("Save activity", Modifier.fillMaxWidth(), enabled = !sharing) { save(false) }
+            Text(tr("GPX contains precise locations and times."), color = KDim, fontSize = 12.sp, lineHeight = 16.sp)
+            KButton("Export GPX", Modifier.fillMaxWidth(), enabled = !sharing) { save(true) }
+        }
+        if (shareMessage.isNotBlank()) Text(tr(shareMessage), color = KDim, fontSize = 12.sp)
+        KNavRow("Saved activities") { history = true }
+        KKeyValueRow("Speed", if (active && point != null) fmt("%.1f km/h", stats.speedKmh) else "—")
+        KKeyValueRow("Top speed", fmt("%.1f km/h", stats.maxSpeedKmh))
+        KKeyValueRow("Altitude", point?.elevation?.let { fmt("%.1f m", it) } ?: "—")
+        KKeyValueRow("Accuracy", point?.let { fmt("%.0f m", it.accuracy) } ?: "—")
+        KKeyValueRow("Latitude", point?.let { fmt("%.6f", it.lat) } ?: "—")
+        KKeyValueRow("Longitude", point?.let { fmt("%.6f", it.lon) } ?: "—")
+        KKeyValueRow("Fix count", stats.samples.toString())
+    }
+    if (reset) KConfirmDialog("Clear track?", "Unsaved points will be lost.", "Reset", true,
+        { ActivityTrack.reset(); shareMessage = "" }, { reset = false })
+}
+
+@Composable
+internal fun RouteMap(route: TrackGeometry) {
+    val color = LocalAppPalette.current.accentText
+    val foreground = KText
+    Box(Modifier.fillMaxWidth().padding(vertical = 8.dp).clip(RoundedCornerShape(16.dp)).background(KPanel)) {
+        Canvas(Modifier.fillMaxWidth().height(144.dp).padding(16.dp)) {
+            val scale = minOf(size.width / route.width, size.height / route.height)
+            fun position(point: com.insta360wear.app.core.tools.RoutePoint) =
+                center + Offset(point.x * scale, point.y * scale)
+            val step = 24.dp.toPx()
+            var line = 0f
+            while (line < maxOf(size.width, size.height)) {
+                if (line < size.width) drawLine(foreground.copy(.07f), Offset(line, 0f), Offset(line, size.height))
+                if (line < size.height) drawLine(foreground.copy(.07f), Offset(0f, line), Offset(size.width, line))
+                line += step
+            }
+            for (points in route.paths) {
+                val path = Path()
+                for ((index, point) in points.withIndex()) {
+                    val pos = position(point)
+                    if (index == 0) path.moveTo(pos.x, pos.y) else path.lineTo(pos.x, pos.y)
+                }
+                drawPath(path, color, style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+            val a = position(route.paths.first().first())
+            val b = position(route.paths.last().last())
+            drawCircle(foreground, 4.dp.toPx(), a)
+            drawCircle(foreground, 6.dp.toPx(), b)
+            drawCircle(color, 4.dp.toPx(), b)
+        }
+        Text("N ↑", color = KDim, modifier = Modifier.align(Alignment.TopEnd).padding(8.dp), fontSize = 11.sp)
     }
 }
 
 @Composable
 fun BleScanScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
-    val palette = LocalAppPalette.current
-    val devices = remember { mutableStateListOf<Triple<String, String, Int>>() }
+    val started = rememberStarted()
+    val devices = remember { mutableStateListOf<BleDeviceUi>() }
     var scanning by remember { mutableStateOf(false) }
-    var bluetoothOff by remember { mutableStateOf(false) }
-    var hasPermission by remember {
-        mutableStateOf(
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED,
-        )
-    }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
-        hasPermission = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            ContextCompat.checkSelfPermission(ctx, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    }
-
-    DisposableEffect(hasPermission) {
-        if (!hasPermission) {
-            launcher.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-            return@DisposableEffect onDispose {}
-        }
-        val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? android.bluetooth.BluetoothManager)?.adapter
-        if (adapter == null || !adapter.isEnabled) {
-            bluetoothOff = true
-            return@DisposableEffect onDispose {}
-        }
-        val scanner = adapter.bluetoothLeScanner
-        val callback = object : ScanCallback() {
-            override fun onScanResult(callbackType: Int, result: ScanResult) {
-                val d: BluetoothDevice = result.device
-                val name = runCatching { d.name }.getOrNull().orEmpty().ifBlank { "Unknown" }
-                val item = Triple(name, d.address, result.rssi)
-                val idx = devices.indexOfFirst { it.second == d.address }
-                if (idx >= 0) devices[idx] = item else devices.add(item)
-            }
-        }
+    var notice by remember { mutableStateOf("") }
+    val scan = rememberPermissionAction(bluetoothPermissions(), { notice = "Bluetooth permission is required" }) {
+        devices.clear()
         scanning = true
-        runCatching { scanner?.startScan(callback) }
-        onDispose {
-            runCatching { scanner?.stopScan(callback) }
+        notice = "Scanning for BLE devices…"
+        BleCameraClient.startScan(ctx, camerasOnly = false, onDevice = { item ->
+            val i = devices.indexOfFirst { it.address == item.address }
+            if (i < 0) devices.add(item) else devices[i] = item
+        }, onFinished = {
             scanning = false
-        }
+            notice = "Nearby BLE Devices (${devices.size})"
+        }, onError = { scanning = false; notice = it })
     }
-
-    PageShell("Smart Accessories", onBack) {
-        Text(
-            tr(
-                when {
-                    bluetoothOff -> "Bluetooth is off"
-                    !hasPermission -> "Location permission is required for BLE scan"
-                    scanning -> "Scanning for BLE devices…"
-                    else -> "BLE scan"
-                },
-            ),
-            color = palette.textSecondary, fontSize = 12.sp,
-            modifier = Modifier.padding(start = 4.dp, end = 4.dp, bottom = 8.dp),
-        )
-        if (devices.isEmpty()) {
-            Column(
-                Modifier.fillMaxWidth().background(KPanel, RoundedCornerShape(16.dp)).padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Text(tr("No devices found yet"), color = KText, fontSize = 14.sp)
-            }
-        } else {
-            // PageShell already scrolls vertically; a plain Column avoids nesting a
-            // LazyColumn inside an infinite-height scroll container (which crashes).
-            Column(Modifier.fillMaxWidth()) {
-                devices.forEach { (name, address, rssi) ->
-                    Row(
-                        Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                            .background(KPanel, RoundedCornerShape(12.dp)).padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                tr(name), color = KText, fontSize = 14.sp, fontWeight = FontWeight.Medium,
-                                maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                address, color = palette.textSecondary, fontSize = 11.sp,
-                                maxLines = 1,
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text("$rssi dBm", color = palette.textSecondary, fontSize = 12.sp, maxLines = 1)
-                    }
+    DisposableEffect(started) {
+        onDispose { if (scanning) { BleCameraClient.stopScan(); scanning = false; notice = "BLE scan" } }
+    }
+    LaunchedEffect(Unit) { scan() }
+    PageShell("Nearby devices", onBack) {
+        Text(tr(notice), color = KText, fontSize = 14.sp)
+        KButton(if (scanning) "Cancel" else "Scan Again", Modifier.fillMaxWidth()) {
+            if (scanning) {
+                BleCameraClient.stopScan()
+                scanning = false
+                notice = "BLE scan"
+            } else scan()
+        }
+        if (notice == "Bluetooth permission is required") KButton("Settings", Modifier.fillMaxWidth()) { appSettings(ctx) }
+        devices.forEach { device ->
+            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp).background(KPanel, RoundedCornerShape(12.dp))
+                .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(tr(device.name), color = KText, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(device.address, color = KDim, fontSize = 11.sp)
                 }
+                Spacer(Modifier.width(8.dp))
+                Text("${device.rssi} dBm", color = KDim, fontSize = 12.sp)
             }
         }
     }

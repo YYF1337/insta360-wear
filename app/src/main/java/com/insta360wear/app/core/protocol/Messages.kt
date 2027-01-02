@@ -16,11 +16,22 @@ object MessageCode {
     const val DELETE_FILES = 12
     const val GET_FILE_LIST = 13
     const val GET_CURRENT_CAPTURE_STATUS = 15
+    const val GET_TIMELAPSE_OPTIONS = 17
+    const val SET_TIMELAPSE_OPTIONS = 18
+    const val START_TIMELAPSE = 22
+    const val STOP_TIMELAPSE = 23
+    const val GET_MINI_THUMBNAIL = 30
+    const val SET_ACTIVE_SENSOR = 65
+    const val GET_ACTIVE_SENSOR = 66
+    const val GET_CAMERA_PARAMS_JSON = 216
+    const val RESET_WIFI = 125
 }
 
 /** Option type ids used by GetOptions / SetOptions. */
 object OptionType {
     const val VIDEO_RESOLUTION = 1
+    const val REMAINING_CAPTURE_TIME = 9
+    const val REMAINING_PICTURES = 10
     const val BATTERY_STATUS = 11
     const val LOCAL_TIME = 12
     const val TIME_ZONE = 13
@@ -40,6 +51,10 @@ object OptionType {
     const val FOCUS_SENSOR = 82
     const val CAMERA_POSTURE = 93
     const val LED_SWITCH = 120
+    const val BEEP_SWITCH = 121
+    const val QUICK_CAPTURE = 55
+    const val VOICE_CONTROL = 106
+    const val TIME_WATERMARK = 157
 }
 
 data class CameraOptions(
@@ -57,6 +72,7 @@ data class CameraOptions(
     val wifiSsid: String? = null,
     val wifiPassword: String? = null,
     val wifiChannel: Int? = null,
+    val numbers: Map<Int, Int> = emptyMap(),
 )
 
 data class CameraFileEntry(
@@ -68,7 +84,11 @@ data class CameraFileEntry(
 data class CaptureStatus(
     val state: Int,
     val captureTime: Int,
-)
+    val shotCount: Int? = null,
+) {
+    val mode get() = ShootingMode.entries.firstOrNull { it.status == state }
+    val idle get() = state == 0
+}
 
 object CameraCommands {
     const val CAPTURE_MODE_NORMAL = 1
@@ -76,8 +96,7 @@ object CameraCommands {
     const val MEDIA_TYPE_PHOTO = 1
     const val MEDIA_TYPE_ALL = 2
 
-    fun buildTakePicture(): ByteArray =
-        Proto.Writer().varintField(1, 0).toByteArray() // TakePicture.Mode.NORMAL
+    fun buildTakePicture(mode: Int = 0): ByteArray = Proto.Writer().varintField(1, mode.toLong()).toByteArray()
 
     const val FUNCTION_MODE_LIVE_STREAM = 1
     const val FUNCTION_MODE_NORMAL_IMAGE = 6
@@ -94,21 +113,41 @@ object CameraCommands {
     fun buildSetFunctionMode(mode: Int): ByteArray =
         Proto.Writer().varintField(3, mode.toLong()).toByteArray()
 
-    /** SetOptions{option_types=[video_sub_mode], value={video_sub_mode=mode}}. */
-    fun buildSetVideoSubMode(mode: Int): ByteArray =
-        Proto.Writer()
-            .packedVarints(1, listOf(OptionType.VIDEO_SUB_MODE))
-            .bytesField(2, Proto.Writer().varintField(OptionType.VIDEO_SUB_MODE, mode.toLong()).toByteArray())
-            .toByteArray()
-
     const val PHOTO_SUB_MODE_SINGLE = 0
 
-    /** SetOptions{option_types=[photo_sub_mode], value={photo_sub_mode=mode}}. */
-    fun buildSetPhotoSubMode(mode: Int): ByteArray =
-        Proto.Writer()
-            .packedVarints(1, listOf(OptionType.PHOTO_SUB_MODE))
-            .bytesField(2, Proto.Writer().varintField(OptionType.PHOTO_SUB_MODE, mode.toLong()).toByteArray())
-            .toByteArray()
+    fun buildSetVideoSubMode(mode: Int) = setOption(OptionType.VIDEO_SUB_MODE, mode)
+    fun buildSetPhotoSubMode(mode: Int) = setOption(OptionType.PHOTO_SUB_MODE, mode)
+
+    fun setOption(type: Int, value: Int): ByteArray = Proto.Writer()
+        .packedVarints(1, listOf(type))
+        .bytesField(2, Proto.Writer().varintField(type, value.toLong()).toByteArray())
+        .toByteArray()
+
+    fun getPhotography(mode: Int, types: List<Int>): ByteArray = Proto.Writer()
+        .packedVarints(1, types)
+        .varintField(2, mode.toLong()).toByteArray()
+
+    fun setPhotography(mode: Int, type: Int, value: Int): ByteArray =
+        setPhotography(mode, listOf(type), Proto.Writer().varintField(type, value.toLong()).toByteArray())
+
+    fun setPhotography(mode: Int, fields: List<Int>, options: ByteArray): ByteArray = Proto.Writer()
+        .packedVarints(1, fields)
+        .bytesField(2, options)
+        .varintField(3, mode.toLong()).toByteArray()
+
+    fun thumbnail(uri: String): ByteArray = Proto.Writer().stringField(1, uri).toByteArray()
+
+    fun extraThumbnail(uri: String): ByteArray = Proto.Writer().stringField(1, uri)
+        .varintField(2, 2).toByteArray()
+
+    fun activeSensor(device: Int): ByteArray {
+        require(device in 1..3)
+        return Proto.Writer().varintField(1, device.toLong()).toByteArray()
+    }
+
+    fun parseActiveSensor(payload: ByteArray): Int? = Proto.decodeFields(payload)
+        .singleOrNull { it.number == 1 && it.wireType == Proto.WIRE_VARINT }
+        ?.longValue?.takeIf { it in 1L..3L }?.toInt()
 
     /**
      * SetPhotographyOptions that puts the camera into its live-view flow:
@@ -147,18 +186,18 @@ object CameraCommands {
         for (f in Proto.decodeFields(payload)) {
             when {
                 f.number == 1 && f.wireType == Proto.WIRE_BYTES -> uris.add(f.bytes.toString(Charsets.UTF_8))
-                f.number == 2 && f.wireType == Proto.WIRE_VARINT -> total = f.longValue.toInt()
+                f.number == 2 && f.wireType == Proto.WIRE_VARINT -> total = f.longValue.coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
             }
         }
         val files = uris.map { uri ->
             val name = uri.substringBefore('?').substringAfterLast('/').ifBlank { uri }
-            val lower = name.lowercase()
-            val isVideo = lower.endsWith(".mp4") || lower.endsWith(".insv") || lower.endsWith(".lrv") ||
-                lower.endsWith(".mov") || lower.endsWith(".ts")
-            CameraFileEntry(uri, name, isVideo)
+            CameraFileEntry(uri, name, isVideoFile(name))
         }
         return files to total
     }
+
+    fun isVideoFile(name: String): Boolean = name.substringBefore('?').substringAfterLast('.').lowercase() in
+        setOf("mp4", "insv", "lrv", "mov", "ts", "m4v", "mkv", "webm")
 
     fun buildDeleteFiles(uris: List<String>): ByteArray {
         val w = Proto.Writer()
@@ -169,6 +208,9 @@ object CameraCommands {
     fun parseDeleteFilesResp(payload: ByteArray): List<String> {
         val failed = ArrayList<String>()
         for (f in Proto.decodeFields(payload)) {
+            if (f.number == 2 && f.wireType == Proto.WIRE_VARINT && f.longValue != 0L) {
+                throw IllegalArgumentException("Delete failed")
+            }
             if (f.number == 1 && f.wireType == Proto.WIRE_BYTES) failed.add(f.bytes.toString(Charsets.UTF_8))
         }
         return failed
@@ -181,15 +223,18 @@ object CameraCommands {
             if (f.number == 1 && f.wireType == Proto.WIRE_BYTES) statusBytes = f.bytes
         }
         val b = statusBytes ?: payload
-        var state: Int? = null
+        // A present, empty nested status is proto3's default idle state.
+        var state: Int? = if (statusBytes != null && b.isEmpty()) 0 else null
         var time = 0
+        var count: Int? = null
         for (f in Proto.decodeFields(b)) {
             when {
                 f.number == 1 && f.wireType == Proto.WIRE_VARINT -> state = f.longValue.toInt()
                 f.number == 2 && f.wireType == Proto.WIRE_VARINT -> time = f.longValue.toInt()
+                f.number == 3 && f.wireType == Proto.WIRE_VARINT -> count = f.longValue.toInt().takeIf { it >= 0 }
             }
         }
-        return state?.let { CaptureStatus(it, time) }
+        return state?.let { CaptureStatus(it, time.coerceAtLeast(0), count) }
     }
 
     /**
@@ -198,37 +243,17 @@ object CameraCommands {
      * 1920x960 is the lowest resolution an X5 will stream and fits the watch's 1080p
      * hardware decoder, so the preview refreshes at the full 30 fps.
      */
-    @Volatile var previewResolution: Int = RES_1920_960P30
-    @Volatile var previewResolution1: Int = RES_424_240P15
-    @Volatile var previewVideoBitrate: Int = 40
-    @Volatile var previewVideoBitrate1: Int = 40
-    @Volatile var previewStreamNum: Int = 0
-    @Volatile var previewIsForLive: Boolean = false
-    @Volatile var previewEnableAudio: Boolean = false
-    @Volatile var previewAudioBitrate: Int = 128000
-    @Volatile var previewAudioSampleRate: Int = 48000
-    @Volatile var previewAudioType: Int = 0
-
-    fun startPreviewPayload(): ByteArray {
-        val w = Proto.Writer()
-        if (previewIsForLive) {
-            w.varintField(1, 1)  // enableAudio
-            w.varintField(3, previewAudioType.toLong())
-            w.varintField(4, previewAudioSampleRate.toLong())
-            w.varintField(5, previewAudioBitrate.toLong())
-        }
-        w.varintField(2, 1)   // enableVideo
-        w.varintField(6, previewVideoBitrate.toLong())
-        w.varintField(7, previewResolution.toLong())
-        w.varintField(8, 1)   // enableGyro
-        w.varintField(9, previewVideoBitrate1.toLong())
-        w.varintField(10, previewResolution1.toLong())
-        w.varintField(11, previewStreamNum.toLong())
-        if (previewIsForLive) w.varintField(13, 1)  // isForLive
-        w.varintField(14, 2)  // source = WIFI
-        w.varintField(16, 2)  // client_type = ANDROID
-        return w.toByteArray()
-    }
+    fun startPreviewPayload(): ByteArray = Proto.Writer()
+        .varintField(2, 1)
+        .varintField(6, 40)
+        .varintField(7, RES_1920_960P30.toLong())
+        .varintField(8, 1)
+        .varintField(9, 40)
+        .varintField(10, RES_424_240P15.toLong())
+        .varintField(11, 0)
+        .varintField(14, 2)
+        .varintField(16, 2)
+        .toByteArray()
 
     val STOP_PREVIEW_PAYLOAD: ByteArray = ByteArray(0)
 }
@@ -236,6 +261,8 @@ object CameraCommands {
 object CameraMessages {
     val QUERY_OPTION_TYPES = intArrayOf(
         OptionType.BATTERY_STATUS,
+        OptionType.REMAINING_CAPTURE_TIME,
+        OptionType.REMAINING_PICTURES,
         OptionType.SERIAL_NUMBER,
         OptionType.UUID,
         OptionType.ACTIVATE_TIME,
@@ -248,89 +275,66 @@ object CameraMessages {
     fun buildGetOptions(types: IntArray = QUERY_OPTION_TYPES): ByteArray =
         Proto.Writer().packedVarints(1, types.toList()).toByteArray()
 
-    /** Parses a GetOptionsResp payload (field 2 = Options). */
-    fun parseGetOptionsResp(payload: ByteArray): CameraOptions? {
-        var optionsBytes: ByteArray? = null
-        for (f in Proto.decodeFields(payload)) {
-            if (f.number == 2 && f.wireType == Proto.WIRE_BYTES) optionsBytes = f.bytes
+    internal fun returnedIds(fields: List<Proto.Field>): Set<Int> = buildSet {
+        for (field in fields) {
+            if (field.number != 1) continue
+            when (field.wireType) {
+                Proto.WIRE_VARINT -> add(field.longValue.toInt())
+                Proto.WIRE_BYTES -> {
+                    var index = 0
+                    while (index < field.bytes.size) {
+                        val (id, end) = Proto.readVarint(field.bytes, index)
+                        add(id.toInt())
+                        index = end
+                    }
+                }
+            }
         }
-        val bytes = optionsBytes ?: return null
-        var batteryLevel: Int? = null
-        var batteryScale: Int? = null
-        var charging: Boolean? = null
-        var serial: String? = null
-        var uuid: String? = null
-        var firmware: String? = null
-        var cameraType: String? = null
-        var activateTime: Long? = null
-        var storageFree: Long? = null
-        var storageTotal: Long? = null
-        var cardState: Int? = null
-        var ssid: String? = null
-        var pwd: String? = null
-        var channel: Int? = null
+    }
 
-        for (f in Proto.decodeFields(bytes)) {
-            if (f.wireType != Proto.WIRE_BYTES) {
-                if (f.number == 15 && f.wireType == Proto.WIRE_VARINT) {
-                    // Defensive: some builds may encode strings as varint? ignore.
-                }
-                continue
-            }
-            when (f.number) {
-                11 -> { // battery_status
-                    for (b in Proto.decodeFields(f.bytes)) {
-                        when (b.number) {
-                            1 -> charging = b.longValue.toInt() == 1 // 0=BATTERY, 1=ADAPTER
-                            2 -> batteryLevel = b.longValue.toInt()
-                            3 -> batteryScale = b.longValue.toInt()
-                        }
-                    }
-                }
-                15 -> serial = f.bytes.toString(Charsets.UTF_8)
-                16 -> uuid = f.bytes.toString(Charsets.UTF_8)
-                19 -> {} // activate_time may be varint; handled below
-                30 -> firmware = f.bytes.toString(Charsets.UTF_8)
-                48 -> cameraType = f.bytes.toString(Charsets.UTF_8)
-                20 -> { // storage_state
-                    for (s in Proto.decodeFields(f.bytes)) {
-                        when (s.number) {
-                            1 -> cardState = s.longValue.toInt()
-                            2 -> storageFree = s.longValue
-                            3 -> storageTotal = s.longValue
-                        }
-                    }
-                }
-                36 -> { // wifi_info
-                    for (w in Proto.decodeFields(f.bytes)) {
-                        when (w.number) {
-                            1 -> ssid = w.bytes.toString(Charsets.UTF_8)
-                            2 -> pwd = w.bytes.toString(Charsets.UTF_8)
-                            3 -> channel = w.longValue.toInt()
-                        }
-                    }
-                }
-            }
+    /** Numeric options may be omitted for a zero value. Only infer zero for returned IDs. */
+    fun readNumbers(payload: ByteArray, requested: Collection<Int>): Map<Int, Int> {
+        val fields = Proto.decodeFields(payload)
+        val values = fields.firstOrNull { it.number == 2 && it.wireType == Proto.WIRE_BYTES } ?: return emptyMap()
+        val result = mutableMapOf<Int, Int>()
+        for (id in returnedIds(fields)) if (id in requested) result[id] = 0
+        for (f in Proto.decodeFields(values.bytes)) {
+            if (f.number !in requested) continue
+            if (f.wireType == Proto.WIRE_VARINT) result[f.number] = f.longValue.toInt()
+            else result.remove(f.number)
         }
-        // activate_time (field 19) is a varint in Options
-        for (f in Proto.decodeFields(bytes)) {
-            if (f.number == 19 && f.wireType == Proto.WIRE_VARINT) activateTime = f.longValue
-        }
+        return result
+    }
+
+    fun parseGetOptionsResp(payload: ByteArray): CameraOptions? {
+        val bytes = Proto.decodeFields(payload).lastOrNull { it.number == 2 && it.wireType == Proto.WIRE_BYTES }
+            ?.bytes ?: return null
+        val fields = Proto.decodeFields(bytes)
+        fun List<Proto.Field>.text(id: Int) = lastOrNull { it.number == id && it.wireType == Proto.WIRE_BYTES }
+            ?.bytes?.toString(Charsets.UTF_8)
+        fun List<Proto.Field>.number(id: Int) = lastOrNull { it.number == id && it.wireType == Proto.WIRE_VARINT }?.longValue
+        fun nested(id: Int) = fields.lastOrNull { it.number == id && it.wireType == Proto.WIRE_BYTES }
+            ?.let { Proto.decodeFields(it.bytes) }
+        val battery = nested(OptionType.BATTERY_STATUS)
+        val storage = nested(OptionType.STORAGE_STATE)
+        val wifi = nested(OptionType.WIFI_INFO)
         return CameraOptions(
-            batteryLevel = batteryLevel,
-            batteryScale = batteryScale,
-            charging = charging,
-            serialNumber = serial,
-            uuid = uuid,
-            firmware = firmware,
-            cameraType = cameraType,
-            activateTime = activateTime,
-            storageFreeBytes = storageFree,
-            storageTotalBytes = storageTotal,
-            storageCardState = cardState,
-            wifiSsid = ssid,
-            wifiPassword = pwd,
-            wifiChannel = channel,
+            batteryLevel = battery?.number(2)?.toInt(),
+            batteryScale = battery?.number(3)?.toInt(),
+            charging = battery?.let { it.number(1) == 1L },
+            serialNumber = fields.text(OptionType.SERIAL_NUMBER),
+            uuid = fields.text(OptionType.UUID),
+            firmware = fields.text(OptionType.FIRMWAREREVISION),
+            cameraType = fields.text(OptionType.CAMERA_TYPE),
+            activateTime = fields.number(OptionType.ACTIVATE_TIME),
+            storageFreeBytes = storage?.number(2)?.coerceAtLeast(0),
+            storageTotalBytes = storage?.number(3)?.coerceAtLeast(0),
+            storageCardState = storage?.let { it.number(1)?.toInt() ?: 0 },
+            wifiSsid = wifi?.text(1),
+            wifiPassword = wifi?.text(2),
+            wifiChannel = wifi?.number(3)?.toInt(),
+            numbers = fields.filter { it.wireType == Proto.WIRE_VARINT }.associate { it.number to it.longValue.toInt() } +
+                readNumbers(payload, listOf(OptionType.REMAINING_CAPTURE_TIME, OptionType.REMAINING_PICTURES)),
         )
     }
 }

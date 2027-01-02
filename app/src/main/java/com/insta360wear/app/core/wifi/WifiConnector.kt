@@ -2,109 +2,149 @@ package com.insta360wear.app.core.wifi
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
-import android.util.Log
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.provider.Settings
+import androidx.annotation.RequiresApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.Closeable
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.Socket
+import java.net.URL
 
-/**
- * Joins the camera Wi-Fi hotspot using the credentials returned over BLE.
- * Uses the legacy WifiManager network API (available on API 27 devices).
- */
+/** Route only camera traffic to the local-only AP. Always release the system network request. */
+class CameraNetwork(
+    private val network: Network? = null,
+    private val release: () -> Unit = {},
+) : Closeable {
+    fun newSocket(): Socket = network?.socketFactory?.createSocket() ?: Socket()
+    fun resolve(host: String): InetAddress = network?.getByName(host) ?: InetAddress.getByName(host)
+    fun open(url: URL): HttpURLConnection = (network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection
+    override fun close() = release()
+}
+
 object WifiConnector {
-    private const val TAG = "InstaWearWifi"
+    /** A local-only camera hotspot may coexist with a cellular or paired-phone default route. */
+    @Suppress("DEPRECATION")
+    fun cameraRoute(ctx: Context): Network? = runCatching {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        cm.allNetworks.firstOrNull { network ->
+            cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true &&
+                cm.getLinkProperties(network)?.linkAddresses?.any { link ->
+                    link.address.hostAddress?.startsWith("192.168.42.") == true
+                } == true
+        }
+    }.getOrNull()
 
-    /** Whether the running device's Wi-Fi hardware supports the 5 GHz band. */
-    fun is5GhzSupported(ctx: Context): Boolean = runCatching {
-        val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        @Suppress("DEPRECATION")
-        wm.is5GHzBandSupported
+    fun is5GhzSupported(ctx: Context): Boolean =
+        ctx.applicationContext.getSystemService(WifiManager::class.java)?.is5GHzBandSupported == true
+
+    fun isEnabled(ctx: Context): Boolean = runCatching {
+        ctx.applicationContext.getSystemService(WifiManager::class.java)?.isWifiEnabled == true
     }.getOrDefault(false)
 
-    @SuppressLint("MissingPermission")
-    suspend fun connect(ctx: Context, ssid: String, password: String, timeoutMs: Long = 20_000): Result<String> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-                Log.d(TAG, "connect ssid=$ssid wifiEnabled=${wm.isWifiEnabled}")
-                if (!wm.isWifiEnabled) {
-                    @Suppress("DEPRECATION")
-                    val requested = runCatching { wm.isWifiEnabled = true }.getOrDefault(false)
-                    Log.d(TAG, "setWifiEnabled returned=$requested")
-                    val quickDeadline = System.currentTimeMillis() + 2000
-                    while (!wm.isWifiEnabled && System.currentTimeMillis() < quickDeadline) delay(300)
-                    if (!wm.isWifiEnabled) {
-                        // Some ROMs block app-level Wi-Fi toggling; ask the system Wi-Fi panel
-                        // to be shown and wait for the user to turn Wi-Fi on.
-                        Log.d(TAG, "opening system Wi-Fi settings to enable Wi-Fi")
-                        val intent = android.content.Intent(android.provider.Settings.ACTION_WIFI_SETTINGS)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        runCatching { ctx.applicationContext.startActivity(intent) }
-                        val waitDeadline = System.currentTimeMillis() + 30_000
-                        while (!wm.isWifiEnabled && System.currentTimeMillis() < waitDeadline) delay(500)
-                        Log.d(TAG, "wifiEnabled after settings=${wm.isWifiEnabled}")
-                    }
-                    delay(800)
-                }
-                @Suppress("DEPRECATION")
-                val wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "InstaWear:join")
-                runCatching { wifiLock.acquire() }
-                val quotedSsid = "\"$ssid\""
-                val quotedPwd = "\"$password\""
-                val existing = wm.configuredNetworks?.firstOrNull { it.SSID == quotedSsid || it.SSID == ssid }
-                val netId: Int
-                if (existing != null) {
-                    netId = existing.networkId
-                    if (existing.preSharedKey != quotedPwd) {
-                        existing.preSharedKey = quotedPwd
-                        existing.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
-                        @Suppress("DEPRECATION")
-                        wm.updateNetwork(existing)
-                    }
-                } else {
-                    val cfg = WifiConfiguration().apply {
-                        SSID = quotedSsid
-                        preSharedKey = quotedPwd
-                        allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
-                        allowedAuthAlgorithms.set(WifiConfiguration.AuthAlgorithm.OPEN)
-                        allowedProtocols.set(WifiConfiguration.Protocol.WPA)
-                        allowedProtocols.set(WifiConfiguration.Protocol.RSN)
-                    }
-                    @Suppress("DEPRECATION")
-                    val id = wm.addNetwork(cfg)
-                    if (id == -1) throw IllegalStateException("Unable to add camera Wi-Fi network")
-                    Log.d(TAG, "added network id=$id")
-                    netId = id
-                }
-                @Suppress("DEPRECATION")
-                wm.disconnect()
-                delay(300)
-                val en = wm.enableNetwork(netId, true)
-                @Suppress("DEPRECATION")
-                wm.saveConfiguration()
-                @Suppress("DEPRECATION")
-                wm.reconnect()
-                Log.d(TAG, "enableNetwork=$en netId=$netId")
+    fun openSettings(ctx: Context): Boolean {
+        val actions = buildList {
+            if (Build.VERSION.SDK_INT >= 29) add(Settings.Panel.ACTION_WIFI)
+            add(Settings.ACTION_WIFI_SETTINGS)
+            add(Settings.ACTION_WIRELESS_SETTINGS)
+        }
+        return actions.any { action ->
+            runCatching { ctx.startActivity(Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+        }
+    }
 
-                val deadline = System.currentTimeMillis() + timeoutMs
-                while (System.currentTimeMillis() < deadline) {
-                    @Suppress("DEPRECATION")
-                    val info = wm.connectionInfo
-                    @Suppress("DEPRECATION")
-                    val connectedSsid = info?.ssid
-                    @Suppress("DEPRECATION")
-                    val ip = info?.ipAddress ?: 0
-                    if ((connectedSsid == quotedSsid || connectedSsid == ssid) && ip != 0) {
-                        Log.d(TAG, "joined $ssid ip=${info?.ipAddress}")
-                        runCatching { wifiLock.release() }
-                        return@runCatching ssid
-                    }
-                    delay(500)
-                }
-                Log.w(TAG, "join timed out, last info=${wm.connectionInfo?.ssid} enabled=${wm.isWifiEnabled}")
-                throw IllegalStateException("Joining camera Wi-Fi timed out")
+    suspend fun connect(ctx: Context, ssid: String, password: String): CameraNetwork {
+        require(ssid.isNotBlank() && ssid.toByteArray().size <= 32 && ssid.none { it.isISOControl() })
+        val wifi = ctx.applicationContext.getSystemService(WifiManager::class.java) ?: error("Wi-Fi unavailable")
+        if (!wifi.isWifiEnabled) {
+            @Suppress("DEPRECATION")
+            if (Build.VERSION.SDK_INT < 29) {
+                runCatching { wifi.isWifiEnabled = true }
+                withTimeoutOrNull(2500) { while (!wifi.isWifiEnabled) delay(200) }
+            }
+            if (!wifi.isWifiEnabled) {
+                check(openSettings(ctx)) { "Turn on Wi-Fi and try again" }
+                withTimeoutOrNull(30000) { while (!wifi.isWifiEnabled) delay(400) }
+                    ?: error("Turn on Wi-Fi and try again")
             }
         }
+        return if (Build.VERSION.SDK_INT >= 29) requestNetwork(ctx, ssid, password)
+            else withContext(Dispatchers.IO) {
+                joinLegacy(wifi, ssid, password)
+                CameraNetwork(cameraRoute(ctx))
+            }
+    }
+
+    @RequiresApi(29)
+    @SuppressLint("MissingPermission")
+    private suspend fun requestNetwork(ctx: Context, ssid: String, password: String): CameraNetwork {
+        val cm = ctx.getSystemService(ConnectivityManager::class.java)
+        val spec = WifiNetworkSpecifier.Builder().setSsid(ssid).apply {
+            if (password.isNotEmpty()) setWpa2Passphrase(password)
+        }.build()
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .setNetworkSpecifier(spec)
+            .build()
+        val result = CompletableDeferred<Network>()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { result.complete(network) }
+            override fun onUnavailable() { result.completeExceptionally(IOException("Camera Wi-Fi unavailable")) }
+        }
+        cm.requestNetwork(request, callback, 45000)
+        fun release() { runCatching { cm.unregisterNetworkCallback(callback) } }
+        return try {
+            val network = withTimeoutOrNull(46000) { result.await() } ?: error("Joining camera Wi-Fi timed out")
+            CameraNetwork(network, ::release)
+        } catch (e: Exception) {
+            release()
+            throw e
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @SuppressLint("MissingPermission")
+    private suspend fun joinLegacy(wm: WifiManager, ssid: String, password: String) {
+        fun quote(s: String) = "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
+        val name = quote(ssid)
+        fun joined(): Boolean {
+            val info = wm.connectionInfo ?: return false
+            return (info.ssid == name || info.ssid == ssid) && info.ipAddress != 0
+        }
+        if (joined()) return
+        val existing = wm.configuredNetworks?.find { it.SSID == name || it.SSID == ssid }
+        val config = WifiConfiguration().apply {
+            SSID = name
+            if (password.isEmpty()) {
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+            } else {
+                preSharedKey = quote(password)
+                allowedKeyManagement.set(WifiConfiguration.KeyMgmt.WPA_PSK)
+            }
+        }
+        val id = if (existing == null) wm.addNetwork(config) else {
+            config.networkId = existing.networkId
+            // ROMs may forbid editing a network created in system settings.
+            if (password.isNotEmpty()) wm.updateNetwork(config)
+            existing.networkId
+        }
+        check(id != -1 && wm.enableNetwork(id, true)) { "Unable to join camera Wi-Fi" }
+        wm.reconnect()
+        withTimeoutOrNull(20000) { while (!joined()) delay(400) } ?: error("Joining camera Wi-Fi timed out")
+    }
 }

@@ -46,7 +46,7 @@ jobs:
       - name: Build Release APK
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleRelease --console=plain
+          ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --console=plain
 
       - name: Package installable APK
         id: pkg

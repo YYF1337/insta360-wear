@@ -33,11 +33,22 @@ object Proto {
             }
         }
 
-        fun tag(fieldNumber: Int, wireType: Int): Writer = varint(((fieldNumber.toLong() shl 3) or wireType.toLong()))
+        fun tag(fieldNumber: Int, wireType: Int): Writer {
+            require(fieldNumber in 1..0x1fff_ffff)
+            return varint((fieldNumber.toLong() shl 3) or wireType.toLong())
+        }
 
         fun varintField(fieldNumber: Int, value: Long): Writer {
             tag(fieldNumber, WIRE_VARINT)
             return varint(value)
+        }
+
+        fun doubleField(fieldNumber: Int, value: Double): Writer {
+            require(value.isFinite())
+            tag(fieldNumber, WIRE_FIXED64)
+            val bits = value.toBits()
+            for (i in 0..7) out.write((bits ushr (i * 8)).toInt())
+            return this
         }
 
         fun bytesField(fieldNumber: Int, value: ByteArray): Writer {
@@ -65,6 +76,7 @@ object Proto {
         while (pos < data.size) {
             val (tag, p1) = readVarint(data, pos)
             pos = p1
+            require(tag in 8..0xffff_ffffL && result.size < 8192) { "Invalid camera message" }
             val field = (tag ushr 3).toInt()
             val wire = (tag and 7L).toInt()
             when (wire) {
@@ -74,7 +86,7 @@ object Proto {
                     result.add(Field(field, wire, longValue = v))
                 }
                 WIRE_FIXED64 -> {
-                    if (pos + 8 > data.size) break
+                    require(data.size - pos >= 8) { "Incomplete camera message" }
                     var v = 0L
                     for (i in 0 until 8) v = v or ((data[pos + i].toLong() and 0xFF) shl (8 * i))
                     pos += 8
@@ -82,19 +94,19 @@ object Proto {
                 }
                 WIRE_BYTES -> {
                     val (len, p2) = readVarint(data, pos)
+                    require(len in 0L..(data.size - p2).toLong()) { "Invalid camera message length" }
                     val n = len.toInt()
-                    if (n < 0 || p2 + n > data.size) break
                     pos = p2 + n
                     result.add(Field(field, wire, bytes = data.copyOfRange(p2, p2 + n)))
                 }
                 WIRE_FIXED32 -> {
-                    if (pos + 4 > data.size) break
+                    require(data.size - pos >= 4) { "Incomplete camera message" }
                     var v = 0L
                     for (i in 0 until 4) v = v or ((data[pos + i].toLong() and 0xFF) shl (8 * i))
                     pos += 4
                     result.add(Field(field, wire, longValue = v))
                 }
-                else -> break
+                else -> throw IllegalArgumentException("Invalid camera message type")
             }
         }
         return result
@@ -103,13 +115,15 @@ object Proto {
     fun readVarint(data: ByteArray, start: Int): Pair<Long, Int> {
         var result = 0L
         var shift = 0
+        require(start in data.indices) { "Missing value" }
         var pos = start
         while (pos < data.size && shift < 64) {
             val b = data[pos++].toInt() and 0xFF
+            require(shift < 63 || b <= 1) { "Camera value out of range" }
             result = result or ((b and 0x7F).toLong() shl shift)
-            if (b and 0x80 == 0) break
+            if (b and 0x80 == 0) return result to pos
             shift += 7
         }
-        return result to pos
+        throw IllegalArgumentException("Truncated camera value")
     }
 }

@@ -1,9 +1,7 @@
 package com.insta360wear.app.ui.screens
 
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,7 +10,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -26,9 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,7 +37,6 @@ import com.insta360wear.app.core.wifi.WifiConnector
 import com.insta360wear.app.ui.components.KLanguageSelector
 import com.insta360wear.app.ui.components.KThemeSelector
 import com.insta360wear.app.ui.components.KToggleRow
-import com.insta360wear.app.ui.components.OColors
 import com.insta360wear.app.ui.components.OImage
 import com.insta360wear.app.ui.components.PressBox
 import com.insta360wear.app.ui.theme.LocalAppPalette
@@ -174,38 +168,13 @@ fun MeScreen(onOpen: (String) -> Unit = {}) {
 
         Spacer(Modifier.height(14.dp))
 
-        // Smart Accessories card
-        Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(16.dp)).background(pal.cardBg)
-                .padding(vertical = 20.dp),
-        ) {
-            Text(
-                tr("Smart Accessories"),
-                fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = pal.textPrimary,
-                modifier = Modifier.padding(start = 16.dp, bottom = 14.dp),
-            )
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp),
-                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp),
-            ) {
-                AccCard(R.drawable.oi_me_acc_toast, "Toast") { onOpen("accessories") }
-                AccCard(R.drawable.oi_me_acc_snap, "Snap") { onOpen("accessories") }
-                AccCard(R.drawable.oi_me_acc_printer, "Pocket Printer") { onOpen("accessories") }
-                AccCard(R.drawable.oi_me_acc_other, "Other Accessories") { onOpen("accessories") }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        // List rows card
+        // Watch tools
         Column(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp)
                 .clip(RoundedCornerShape(16.dp)).background(pal.cardBg),
         ) {
-            MeListRow(R.drawable.oi_me_gps, "GPS Activity Stats") { onOpen("gpsStats") }
+            MeListRow(R.drawable.oi_me_acc_other, "Nearby devices") { onOpen("accessories") }
             MeListRow(R.drawable.oi_me_watermark, "Level Gauge") { onOpen("level") }
-            MeListRow(R.drawable.oi_me_firmware, "Device information") { onOpen("devInfo") }
             MeListRow(R.drawable.ic_me_info, "About") { onOpen("about") }
         }
 
@@ -228,31 +197,6 @@ private fun MeFeatureCell(
         Spacer(Modifier.height(6.dp))
         Text(
             tr(title), fontSize = 12.sp, color = pal.textPrimary,
-            textAlign = TextAlign.Center, lineHeight = 14.sp,
-            maxLines = 2, overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-@Composable
-private fun AccCard(icon: Int, label: String, onClick: () -> Unit) {
-    val pal = LocalAppPalette.current
-    Column(
-        Modifier.width(104.dp).clip(RoundedCornerShape(8.dp)).background(pal.cardAltBg)
-            .clickable(onClick = onClick).padding(vertical = 10.dp, horizontal = 4.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Box(Modifier.height(46.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Image(
-                painter = painterResource(id = icon),
-                contentDescription = label,
-                modifier = Modifier.size(width = 76.dp, height = 44.dp),
-                contentScale = ContentScale.Fit,
-            )
-        }
-        Spacer(Modifier.height(4.dp))
-        Text(
-            tr(label), fontSize = 12.sp, color = pal.textPrimary,
             textAlign = TextAlign.Center, lineHeight = 14.sp,
             maxLines = 2, overflow = TextOverflow.Ellipsis,
         )

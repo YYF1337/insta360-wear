@@ -24,6 +24,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,11 +50,11 @@ fun PageShell(
     scrollable: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().background(KBg)) {
+    Column(Modifier.fillMaxSize().background(KBg).pointerInput(Unit) { /* Block taps through overlay pages. */ }) {
         Box(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 14.dp)) {
             Icon(
-                Icons.Filled.ArrowBack, "Back", tint = KText,
-                modifier = Modifier.align(Alignment.CenterStart).size(26.dp).clickable { onBack() },
+                Icons.Filled.ArrowBack, tr("Back"), tint = KText,
+                modifier = Modifier.align(Alignment.CenterStart).size(44.dp).clickable { onBack() }.padding(9.dp),
             )
             Text(tr(title), color = KText, fontSize = 18.sp, fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,

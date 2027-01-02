@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="works" path="Download/camera/" />
+    <files-path name="internal_works" path="camera/" />
+    <files-path name="activity" path="tracks/" />
+</paths>

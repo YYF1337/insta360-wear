@@ -1,6 +1,6 @@
 package com.insta360wear.app.ui
 
-import android.app.Activity
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,11 +21,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import com.insta360wear.app.core.media.EditorState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,127 +56,120 @@ import com.insta360wear.app.ui.screens.CaptureScreen
 import com.insta360wear.app.ui.screens.DeviceScreen
 import com.insta360wear.app.ui.screens.HomeScreen
 import com.insta360wear.app.ui.screens.MeScreen
-import com.insta360wear.app.ui.screens.PlaceholderScreen
+import com.insta360wear.app.ui.screens.DeviceSettingsScreen
+import com.insta360wear.app.ui.screens.EditorScreen
 import com.insta360wear.app.ui.theme.LocalAppPalette
 import com.insta360wear.app.ui.theme.LocalIsDarkTheme
 
-enum class Tab(val label: String) {
-    Home("Home"),
-    Album("Album"),
-    Capture(""),
-    Device("Device"),
-    Me("Me"),
-}
+enum class Tab { Home, Album, Capture, Edit, Me }
 
 @Composable
 fun AppRoot() {
     val st by AppState.state.collectAsState()
     var tab by rememberSaveable { mutableStateOf(Tab.Home) }
-    var lastMainTab by remember { mutableStateOf(Tab.Home) }
     var stackRaw by rememberSaveable { mutableStateOf("") }
-    val stack = remember(stackRaw) { stackRaw.split(">").filter { it.isNotBlank() } }
-    val sub = stack.lastOrNull() ?: ""
-    var captureOpen by rememberSaveable { mutableStateOf(false) }
-
-    fun push(route: String) { stackRaw = (stack + route).joinToString(">") }
-    fun pop() { stackRaw = stack.dropLast(1).joinToString(">") }
-    fun openDiscovery() { push("discover") }
+    var localAlbum by rememberSaveable { mutableStateOf(false) }
+    var work by rememberSaveable { mutableStateOf<String?>(null) }
+    var editing by rememberSaveable(stateSaver = EditorState.names) { mutableStateOf(emptyList<String>()) }
+    val holder = rememberSaveableStateHolder()
+    val route = stackRaw.substringAfterLast('>')
+    fun push(name: String) { stackRaw = if (stackRaw.isEmpty()) name else "$stackRaw>$name" }
+    fun pop() { stackRaw = stackRaw.substringBeforeLast('>', "") }
     fun openCapture() {
-        if (!AppState.state.value.connected) { push("discover"); return }
-        if (tab != Tab.Capture) lastMainTab = tab
-        captureOpen = true
+        push(if (st.connected) "capture" else "discoverCapture")
     }
-
-    BackHandler(enabled = captureOpen || stack.isNotEmpty() || tab != Tab.Home) {
-        when {
-            captureOpen -> { captureOpen = false; tab = lastMainTab }
-            stack.isNotEmpty() -> pop()
-            else -> tab = Tab.Home
-        }
+    fun album(local: Boolean, selected: String? = null) {
+        localAlbum = local
+        work = selected
+        stackRaw = ""
+        tab = Tab.Album
     }
-
-    val showBottomBar = !captureOpen && stack.isEmpty()
+    fun edit(names: List<String>) {
+        holder.removeState(Tab.Edit.name)
+        editing = names
+        work = null
+        stackRaw = ""
+        tab = Tab.Edit
+    }
+    BackHandler(enabled = route.isNotEmpty() || tab != Tab.Home) {
+        if (route.isNotEmpty()) pop() else tab = Tab.Home
+    }
     val pal = LocalAppPalette.current
-    val isDark = LocalIsDarkTheme.current
-    val rootBg = when {
-        captureOpen -> Color.Black
-        stack.isNotEmpty() -> pal.pageBg
-        tab == Tab.Album -> Color.Black
-        tab == Tab.Me -> pal.groupBg
-        else -> if (isDark) pal.pageBg else Color.White
-    }
-    // Capture and Album are always dark surfaces regardless of the app theme, so the
-    // system bar icons must follow the actual background to stay visible.
-    val darkSurface = captureOpen || (stack.isEmpty() && tab == Tab.Album) || isDark
+    val dark = route == "capture" || (route.isEmpty() && tab == Tab.Album)
     val view = LocalView.current
+    val activity = LocalActivity.current
+    val height = if (com.insta360wear.app.ui.components.narrowScreen(240)) 50.dp else 58.dp
     SideEffect {
-        val window = (view.context as? Activity)?.window ?: return@SideEffect
+        val window = activity?.window ?: return@SideEffect
         WindowCompat.getInsetsController(window, view).apply {
-            isAppearanceLightStatusBars = !darkSurface
-            isAppearanceLightNavigationBars = !darkSurface
+            isAppearanceLightStatusBars = !dark && !pal.dark
+            isAppearanceLightNavigationBars = !dark && !pal.dark
         }
     }
 
-    Box(Modifier.fillMaxSize().background(rootBg)) {
-        Box(Modifier.fillMaxSize().then(if (showBottomBar) Modifier.padding(bottom = 70.dp) else Modifier)) {
-            when (tab) {
-                Tab.Home -> HomeScreen(
-                    onOpenCapture = { openCapture() },
-                    onOpenAlbum = { tab = Tab.Album },
-                    onOpenDevice = { tab = Tab.Device },
-                    onOpenDiscovery = { openDiscovery() },
+    Box(Modifier.fillMaxSize().background(if (dark) Color.Black else pal.pageBg).navigationBarsPadding()) {
+        when (route) {
+            "" -> {
+                Box(Modifier.fillMaxSize().padding(bottom = height)) {
+                    holder.SaveableStateProvider(tab.name) {
+                        when (tab) {
+                            Tab.Home -> HomeScreen(
+                                onOpenCapture = { openCapture() },
+                                onOpenAlbum = { name -> album(true, name) },
+                                onOpenDevice = { push("device") },
+                                onOpenDiscovery = { push("discover") },
+                                onEdit = { edit(listOf(it)) },
+                            )
+                            Tab.Album -> AlbumScreen(
+                                initialLocal = localAlbum, initialWork = work,
+                                onSource = { localAlbum = it }, onConsumed = { work = null },
+                                onOpenDiscovery = { push("discover") }, onEdit = { edit(it) },
+                                onLocalCopy = { album(true, it) },
+                            )
+                            Tab.Edit -> EditorScreen(editing, onClips = { editing = it }, onAlbum = { album(true, it) })
+                            Tab.Me -> MeScreen { push(if (it == "connect") "device" else it) }
+                            Tab.Capture -> Unit
+                        }
+                    }
+                }
+                WearBottomBar(
+                    current = tab, connected = st.connected, height = height,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    onSelect = {
+                        if (it == Tab.Album && tab != it) localAlbum = !st.wifi
+                        tab = it
+                    },
+                    onCenterShutter = { openCapture() },
                 )
-                Tab.Album -> AlbumScreen(onOpenDiscovery = { openDiscovery() })
-                Tab.Device -> DeviceScreen(onBack = { tab = Tab.Home }, onOpenDiscovery = { openDiscovery() })
-                Tab.Me -> MeScreen(onOpen = { route ->
-                    if (route == "connect") { tab = Tab.Device } else push(route)
-                })
-                Tab.Capture -> Box(Modifier.fillMaxSize())
             }
-        }
-
-        if (showBottomBar) {
-            WearBottomBar(
-                current = tab,
-                connected = st.connected,
-                modifier = Modifier.align(Alignment.BottomCenter),
-                onSelect = { t -> tab = t },
-                onCenterShutter = { openCapture() },
-            )
-        }
-
-        if (captureOpen) {
-            CaptureScreen(
-                onExit = { captureOpen = false; tab = lastMainTab },
-                onOpenAlbum = { captureOpen = false; tab = Tab.Album; lastMainTab = Tab.Album },
-            )
-        }
-
-        if (stack.isNotEmpty()) {
-            Box(Modifier.fillMaxSize().background(pal.pageBg).statusBarsPadding().navigationBarsPadding()) {
-                when (sub) {
-                    "about" -> AboutScreen(onBack = { pop() })
-                    "discover" -> CameraDiscoveryScreen(onBack = { pop() })
-                    "gpsStats" -> GpsStatsScreen(onBack = { pop() })
-                    "accessories" -> BleScanScreen(onBack = { pop() })
-                    "level" -> LevelGaugeScreen(onBack = { pop() })
-                    "devSettings" -> PlaceholderScreen("Device Settings", onBack = { pop() })
-                    "devInfo" -> PlaceholderScreen("Device information", onBack = { pop() })
-                    else -> PlaceholderScreen(sub, onBack = { pop() })
+            "capture" -> CaptureScreen(onExit = { pop() }, onOpenAlbum = { album(!st.wifi) })
+            else -> Box(Modifier.fillMaxSize().statusBarsPadding()) {
+                when (route) {
+                    "discover", "discoverCapture" -> CameraDiscoveryScreen(
+                        onBack = { pop() },
+                        onConnected = {
+                            pop()
+                            if (route == "discoverCapture") push("capture")
+                            if (tab == Tab.Album && st.wifi) localAlbum = false
+                        },
+                    )
+                    "device", "devInfo" -> DeviceScreen({ pop() }, { push("discover") }, { push("devSettings") })
+                    "devSettings" -> DeviceSettingsScreen({ pop() }, { push("discover") })
+                    "about" -> AboutScreen { pop() }
+                    "gpsStats" -> GpsStatsScreen { pop() }
+                    "accessories" -> BleScanScreen { pop() }
+                    "level" -> LevelGaugeScreen { pop() }
                 }
             }
         }
     }
 }
 
-/**
- * Bottom bar geometry mirrors the Lite layout: 70dp height, 8dp horizontal
- * padding, equal-weight tab slots and a centered 46dp shutter button.
- */
 @Composable
 private fun WearBottomBar(
     current: Tab,
     connected: Boolean,
+    height: androidx.compose.ui.unit.Dp,
     modifier: Modifier = Modifier,
     onSelect: (Tab) -> Unit,
     onCenterShutter: () -> Unit,
@@ -184,9 +179,9 @@ private fun WearBottomBar(
     val labelColor = if (dark) Color.White else Color(0xFF000000)
     val selectedTint = LocalAppPalette.current.accentText
 
-    Box(modifier.fillMaxWidth().height(70.dp).background(barBg)) {
+    Box(modifier.fillMaxWidth().height(height).background(barBg)) {
         Row(
-            Modifier.fillMaxWidth().height(70.dp).padding(horizontal = 8.dp),
+            Modifier.fillMaxWidth().height(height).padding(horizontal = 8.dp),
             verticalAlignment = Alignment.Top,
         ) {
             TabItemSlot(
@@ -215,18 +210,18 @@ private fun WearBottomBar(
                 onClick = { onSelect(Tab.Album) },
                 modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.width(78.dp))
+            Spacer(Modifier.width(if (height < 56.dp) 42.dp else 64.dp))
             TabItemSlot(
-                label = "Device",
-                selRes = R.drawable.oi_me_dev_settings,
-                normRes = R.drawable.oi_me_dev_settings,
-                darkSelRes = R.drawable.oi_me_dev_settings,
-                darkNormRes = R.drawable.oi_me_dev_settings,
-                selected = current == Tab.Device,
+                label = "Edit",
+                selRes = R.drawable.oi_tab_edit_sel,
+                normRes = R.drawable.oi_tab_edit_norm,
+                darkSelRes = R.drawable.oi_tab_edit_sel_dark,
+                darkNormRes = R.drawable.oi_tab_edit_norm_dark,
+                selected = current == Tab.Edit,
                 dark = dark,
                 labelColor = labelColor,
                 selectedTint = selectedTint,
-                onClick = { onSelect(Tab.Device) },
+                onClick = { onSelect(Tab.Edit) },
                 modifier = Modifier.weight(1f),
             )
             TabItemSlot(
@@ -245,13 +240,13 @@ private fun WearBottomBar(
         }
 
         PressBox(
-            modifier = Modifier.align(Alignment.TopCenter).padding(top = 10.dp).size(46.dp),
+            modifier = Modifier.align(Alignment.Center).size(if (height < 56.dp) 40.dp else 46.dp),
             onClick = onCenterShutter,
             scaleDown = 0.92f,
         ) {
             Image(
                 painter = painterResource(id = if (connected) R.drawable.oi_main_shutter_conn else R.drawable.oi_main_shutter_unconn),
-                contentDescription = "Capture",
+                contentDescription = tr("Capture"),
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,
             )
@@ -274,17 +269,17 @@ private fun TabItemSlot(
     modifier: Modifier = Modifier,
 ) {
     val res = if (dark) (if (selected) darkSelRes else darkNormRes) else (if (selected) selRes else normRes)
-    val tintable = label == "Me" || label == "Device"
+    val tintable = label == "Me"
     Column(
         modifier = modifier.height(56.dp).clickable(
             interactionSource = remember { MutableInteractionSource() },
             indication = null,
-        ) { onClick() }.padding(top = 12.dp),
+        ) { onClick() }.padding(top = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Image(
             painter = painterResource(id = res),
-            contentDescription = label,
+            contentDescription = null,
             modifier = Modifier.size(26.dp),
             contentScale = ContentScale.Fit,
             colorFilter = if (tintable) {
